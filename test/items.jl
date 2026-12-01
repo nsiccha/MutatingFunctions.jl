@@ -86,6 +86,42 @@
               c == [11.0, 22.0, 33.0]
     end
 
+    @testset "vector broadcast sizes the cache as broadcast does" begin
+        v2 = [1.0, 2.0]
+        # A leading `Int` used to be taken for the running length (cache sized 5).
+        @test apply!!(Float64[], broadcast, +, 5, v2) == [6.0, 7.0]
+        c = zeros(2)
+        @test apply!!(c, broadcast, +, 5, v2) === c && c == [6.0, 7.0]
+        backing = zeros(4); cv = @view backing[2:3]
+        @test apply!!(cv, broadcast, +, 5, v2) === cv && backing == [0.0, 6.0, 7.0, 0.0]
+        # A length-1 argument stretches, so a length-0 one sets the length; it
+        # used to be the longest argument's length.
+        c = [1.0, 2.0]
+        @test apply!!(c, broadcast, +, Float64[], 1.0) === c && isempty(c)
+        @test apply!!(Float64[], broadcast, +, [1.0], Float64[]) == Float64[]
+        # Tuples and non-array iterables have a length too; functions, types and
+        # strings are scalars.
+        @test apply!!(Float64[], broadcast, +, (1.0, 2.0), 1.0) == [2.0, 3.0]
+        @test apply!!(Float64[], broadcast, +, (x for x in v2), 1.0) == [2.0, 3.0]
+        @test apply!!(Float64[], broadcast, (g, x) -> g(x), abs, [-1.0, 2.0]) == [1.0, 2.0]
+        @test apply!!(Float64[], broadcast, (T, x) -> T(x), Float64, [1, 2]) == [1.0, 2.0]
+        @test apply!!(Float64[], broadcast, (s, x) -> length(s) * x, "ab", v2) == [2.0, 4.0]
+        @test apply!!(Float64[], broadcast, +, fill(3.0), v2) == [4.0, 5.0]
+        @test_throws DimensionMismatch apply!!(Float64[], broadcast, +, [1.0, 2.0, 3.0], v2)
+        # The pre-sized hot path allocates nothing (measured inside a function).
+        add!(c, a, b) = apply!!(c, broadcast, +, a, b)
+        fused!(c, a, b) = apply!!(c, broadcast, (x, y, z) -> x * y + z, a, 2.0, b)
+        shift!(c, a) = apply!!(c, broadcast, +, 5, a)
+        alloc_add(c, a, b) = @allocated add!(c, a, b)
+        alloc_fused(c, a, b) = @allocated fused!(c, a, b)
+        alloc_shift(c, a) = @allocated shift!(c, a)
+        a = randn(8); b = randn(8); c = zeros(8)
+        alloc_add(c, a, b); alloc_fused(c, a, b); alloc_shift(c, a)
+        @test alloc_add(c, a, b) == 0
+        @test alloc_fused(c, a, b) == 0
+        @test alloc_shift(c, a) == 0
+    end
+
     @testset "gather (getindex) fills cache in place" begin
         A = collect(10.0:2.0:30.0)          # 11 elements
         c = Float64[]

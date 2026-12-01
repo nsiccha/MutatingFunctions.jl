@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.3
+
+- `apply!!(cache::AbstractVector, broadcast, f, args...)` sizes `cache` to the
+  length `broadcast(f, args...)` has, by broadcast's own rule: each argument's
+  length along its first axis, where a length of 1 (or a scalar) stretches to
+  the others. Before, the size was the longest array argument's length, and an
+  `Int` as the first argument was taken for that length, so
+  `apply!!(c, broadcast, +, 5, [1.0, 2.0])` resized `c` to 5 and threw a
+  `DimensionMismatch`, also when `c` already had length 2. A length-0 argument
+  now gives an empty result as `broadcast` does (it used to throw), and a
+  `Tuple` or another iterable argument counts with its length instead of as a
+  scalar. The pre-sized call still allocates nothing.
+
 ## 0.1.2
 
 - Every call no registered form covers resolves to one generic `apply!!` method
