@@ -129,18 +129,29 @@ apply!!(cache::AbstractVector, ::typeof(copy), A) =
 apply!!(cache::AbstractArray, ::typeof(broadcast), f::F, args::Vararg{Any,N}) where {F,N} =
     (broadcast!(f, cache, args...); cache)
 # Vector keeps the resize-to-fit convenience (an empty/mis-sized buffer grows
-# to match), but sizes the buffer from the argument lengths directly rather than
+# or shrinks to match), but sizes the buffer from the argument lengths directly rather than
 # materializing `Broadcast.combine_axes` — the latter allocates for ≥3-arg and
 # scalar-containing broadcasts, so skipping it keeps the pre-sized hot path (a
 # no-op `resize!`) allocation-free. `broadcast!` still validates compatibility.
 apply!!(cache::AbstractVector, ::typeof(broadcast), f::F, args::Vararg{Any,N}) where {F,N} =
     (_resize!(cache, _broadcast_length(args...)); broadcast!(f, cache, args...); cache)
-# 1-D broadcast length = the longest array argument (scalars broadcast to it);
-# an isbits fold, so it allocates nothing.
-@inline _broadcast_length(args...) = _broadcast_length(1, args...)
-@inline _broadcast_length(n::Int) = n
-@inline _broadcast_length(n::Int, a, rest...) =
-    _broadcast_length(a isa AbstractArray ? max(n, length(a)) : n, rest...)
+# 1-D broadcast length, by broadcast's own rule: each argument's length along
+# the first axis of `Broadcast.broadcastable(arg)` (1 for a scalar), where a
+# length of 1 stretches to the others, so the result is the first length that
+# is not 1, else 1. `broadcast!` still rejects arguments that disagree. The
+# fold has its own name so that a leading `Int` argument is never taken for
+# the running length. It is an isbits fold, so it allocates nothing.
+@inline _broadcast_length(args::Vararg{Any,N}) where {N} = _broadcast_length_fold(1, args...)
+@inline _broadcast_length_fold(n::Int) = n
+@inline _broadcast_length_fold(n::Int, a, rest::Vararg{Any,N}) where {N} =
+    _broadcast_length_fold(n == 1 ? _broadcast_dim1(a) : n, rest...)
+@inline _broadcast_dim1(a) = _first_axis_length(axes(Broadcast.broadcastable(a)))
+# Functions and types broadcast as scalars (`broadcastable` wraps them in a
+# `Ref`); answer that without building the `Ref`, which Julia 1.12 does not
+# always elide (8-16 B per call).
+@inline _broadcast_dim1(::Union{Function,Type}) = 1
+@inline _first_axis_length(::Tuple{}) = 1
+@inline _first_axis_length(ax::Tuple) = length(first(ax))
 
 # `getindex` gather (`A[idx]`, e.g. the `b[group]` gather ubiquitous in
 # hierarchical models). Read the gather ELEMENTWISE from `A` rather than
