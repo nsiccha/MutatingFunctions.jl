@@ -150,6 +150,152 @@
     end
 end
 
+@testitem "MutatingFunctions map and empty gather semantics" begin
+    using MutatingFunctions, Test
+
+    @testset "map follows the allocating call" begin
+        for inputs in ((1:4, 10:11), (1:2, 10:13), (1:4, Int[]),
+                       (Int[], 1:4), (1:4, 10:11, 20:22), (1:4,))
+            expected = map(+, inputs...)
+            for cache in (fill(-999, 5), Int[], view(fill(-999, length(expected) + 2), 2:length(expected)+1))
+                @test apply!!(cache, map, +, inputs...) === cache
+                @test cache == expected
+            end
+        end
+        a = [1, 2, 3]; b = [10]
+        @test apply!!(Int[], map, +, a, b) == map(+, a, b)
+        @test a == [1, 2, 3] && b == [10]
+        for itr in ((x for x in 1:3), Iterators.filter(isodd, 1:5))
+            cache = Int[]
+            @test apply!!(cache, map, x -> 2x, itr) === cache
+            @test cache == map(x -> 2x, itr)
+        end
+        @test apply!!(Int[], map, x -> 2x, (1, 2, 3)) === map(x -> 2x, (1, 2, 3))
+        @test apply!!(Int[], map, () -> 7) === map(() -> 7)
+        @test apply!!(Int[], map, () -> [1, 2]) == map(() -> [1, 2])
+        A = reshape(1:4, 2, 2)
+        @test apply!!(Int[], map, +, A, 1:4) == map(+, A, 1:4)
+
+        mapped!(c, a, b) = apply!!(c, map, +, a, b)
+        alloc_map(c, a, b) = @allocated mapped!(c, a, b)
+        c = zeros(2); a = ones(4); b = ones(2)
+        alloc_map(c, a, b)
+        @test alloc_map(c, a, b) == 0
+    end
+
+    @testset "empty gathers still validate the scalar row" begin
+        A = reshape(collect(1:6), 2, 3)
+        for source in (A, view(A, :, :), reshape(1:6, 2, 3)),
+            idx in (Int[], falses(3), fill(false, 3))
+            cache = [-999]
+            @test apply!!(cache, getindex, source, 1, idx) === cache
+            @test cache == source[1, idx]
+            for row in (0, 3)
+                cache = [-999]
+                @test_throws BoundsError source[row, idx]
+                @test_throws BoundsError apply!!(cache, getindex, source, row, idx)
+                @test cache == [-999]
+            end
+            @test_throws ArgumentError apply!!(Int[], getindex, source, true, idx)
+        end
+        @test apply!!(Int[], getindex, zeros(Int, 2, 0), 1, Int[]) == Int[]
+        @test_throws BoundsError apply!!(Int[], getindex, zeros(Int, 0, 3), 1, Int[])
+
+        gathered!(c, A, idx) = apply!!(c, getindex, A, 1, idx)
+        alloc_gather(c, A, idx) = @allocated gathered!(c, A, idx)
+        c = zeros(Int, 2); idx = [3, 1]
+        alloc_gather(c, A, idx)
+        @test alloc_gather(c, A, idx) == 0
+    end
+end
+
+@testitem "MutatingFunctions quantile input ownership" begin
+    using MutatingFunctions, Test
+    using Statistics: quantile
+
+    p = [0.75, 0.25, 0.5]
+    data = [4.0, 1.0, 3.0, 2.0]
+    for source in (data, view(data, 1:4), 1.0:4.0, (x for x in data)),
+        cache in (Float64[], fill(-999.0, 3), view(fill(-999.0, 5), 2:4))
+        expected = quantile(source, p)
+        @test apply!!(cache, quantile, source, p) === cache
+        @test cache == expected
+        @test data == [4.0, 1.0, 3.0, 2.0]
+        @test p == [0.75, 0.25, 0.5]
+    end
+    # Scalar probabilities and keyword calls use the existing generic fallback.
+    @test apply!!(Float64[], quantile, data, 0.5) == quantile(data, 0.5)
+    @test apply!!(Float64[], quantile, data, p; alpha=0.5, beta=0.5) ==
+          quantile(data, p; alpha=0.5, beta=0.5)
+    @test apply!!(Float64[], quantile, data, Float64[]) == Float64[]
+    @test_throws ArgumentError apply!!(Float64[], quantile, Float64[], p)
+    @test_throws ArgumentError apply!!(Float64[], quantile, data, [-0.1])
+    @test data == [4.0, 1.0, 3.0, 2.0]
+end
+
+@testitem "MutatingFunctions iterator collection and division" begin
+    using MutatingFunctions, Test, LinearAlgebra
+
+    @testset "collect respects iterator size traits" begin
+        for itr in (Iterators.filter(isodd, 1:5), (x for x in 1:5 if isodd(x)),
+                    Iterators.filter(x -> false, 1:5), 1:3, (1, 2, 3))
+            expected = collect(itr)
+            for cache in (Int[], fill(-999, 5), view(zeros(Int, length(expected)), :))
+                @test apply!!(cache, collect, itr) === cache
+                @test cache == expected
+            end
+        end
+        @test apply!!(Int[], collect, reshape(1:4, 2, 2)) == collect(reshape(1:4, 2, 2))
+        collected!(c, itr) = apply!!(c, collect, itr)
+        alloc_collect(c, itr) = @allocated collected!(c, itr)
+        cache = zeros(Int, 3); itr = 1:3
+        alloc_collect(cache, itr)
+        @test alloc_collect(cache, itr) == 0
+    end
+
+    @testset "division delegates non-LU domains to Base" begin
+        tall = [1.0 0.0; 0.0 1.0; 1.0 1.0]
+        wide = copy(transpose(tall))
+        square = [2.0 1.0; 1.0 3.0]
+        for A in (tall, wide, square, lu(square), qr(tall), cholesky(square), Diagonal([2.0, 3.0]))
+            for B in (ones(size(A, 1)), ones(size(A, 1), 2))
+                expected = A \ B
+                before_B = copy(B)
+                cache = zeros(size(expected))
+                @test apply!!(cache, \, A, B) === cache
+                @test cache ≈ expected
+                @test B == before_B
+            end
+        end
+        for B in (tall, wide, square, lu(square), Diagonal([2.0, 3.0]))
+            A = ones(2, size(B, 2))
+            expected = A / B
+            cache = zeros(size(expected))
+            @test apply!!(cache, /, A, B) === cache
+            @test cache ≈ expected
+            @test A == ones(2, size(B, 2))
+        end
+        @test tall == [1.0 0.0; 0.0 1.0; 1.0 1.0]
+        @test square == [2.0 1.0; 1.0 3.0]
+        for a in (2.0, I)
+            cache = zeros(2, 2)
+            @test apply!!(cache, \, a, square) === cache
+            @test cache == a \ square
+            @test apply!!(cache, /, square, a) === cache
+            @test cache == square / a
+        end
+        # A vector left operand has a scalar solution, which passes through.
+        @test apply!!(Float64[], \, [1.0, 2.0], [3.0, 4.0]) ≈ [1.0, 2.0] \ [3.0, 4.0]
+        flat = zeros(4); cache = view(flat, 2:3)
+        @test apply!!(cache, \, tall, ones(3)) === cache
+        @test cache ≈ tall \ ones(3)
+        wrong = fill(-999.0, 4)
+        @test_throws DimensionMismatch apply!!(wrong, \, tall, ones(3))
+        @test wrong == fill(-999.0, 4)
+        @test_throws DimensionMismatch apply!!(zeros(3, 3), /, ones(2, 3), wide)
+    end
+end
+
 @testitem "MutatingFunctions multi-dim gather" begin
     using MutatingFunctions, Test
     using LinearAlgebra
