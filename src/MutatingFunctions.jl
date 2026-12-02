@@ -1,6 +1,6 @@
 module MutatingFunctions
 
-import LinearAlgebra: AbstractVecOrMat, mul!, ldiv!, rdiv!, lu
+import LinearAlgebra: AbstractVecOrMat, LU, mul!, ldiv!, rdiv!, lu
 import Random: rand, randn, rand!, randn!
 import Statistics
 
@@ -99,7 +99,17 @@ apply!!(cache::AbstractVector, ::typeof(ones), n::Integer) =
 apply!!(cache::AbstractVector, ::typeof(fill), v, n::Integer) =
     (_resize!(cache, n); fill!(cache, v); cache)
 apply!!(cache::AbstractVector, ::typeof(map), f::F, cs::Vararg{Any,N}) where {F,N} =
-    (_resize!(cache, length(first(cs))); map!(f, cache, cs...); cache)
+    _map!(cache, f, cs...)
+
+# Vector map stops at the shortest input. Sizing from only the first one can
+# leave a stale (or uninitialized) tail because map! stops before filling it.
+function _map!(cache, f::F, c::AbstractArray, cs::Vararg{AbstractArray,N}) where {F,N}
+    _resize!(cache, minimum(length, (c, cs...)))
+    map!(f, cache, c, cs...)
+    cache
+end
+# Base owns non-array iterator semantics and the zero-collection map(f).
+_map!(cache, f::F, cs::Vararg{Any,N}) where {F,N} = _store!(cache, map(f, cs...))
 
 # `sort`/`reverse` have no direct 2-buffer mutating form — copy into `cache`,
 # then mutate `cache` in place with the `!` counterpart.
@@ -119,7 +129,10 @@ apply!!(cache::AbstractVector, ::typeof(accumulate), op::F, A; kwargs...) where 
 # `collect`/`copy` skip the intermediate allocation the generic fallback would
 # otherwise pay for (calling `f` first, then copying its result into `cache`).
 apply!!(cache::AbstractVector, ::typeof(collect), itr) =
+    _collect!(cache, itr, Base.IteratorSize(typeof(itr)))
+_collect!(cache, itr, ::Union{Base.HasLength,Base.HasShape{1}}) =
     (_resize!(cache, length(itr)); copyto!(cache, itr); cache)
+_collect!(cache, itr, _) = _store!(cache, collect(itr))
 apply!!(cache::AbstractVector, ::typeof(copy), A) =
     (_resize!(cache, length(A)); copyto!(cache, A); cache)
 
@@ -202,6 +215,7 @@ end
 # fills in place instead of hitting `resize!(::SubArray, ::Int)`.
 function apply!!(cache::AbstractVector, ::typeof(getindex), A::AbstractMatrix,
                  i::Integer, idx::AbstractVector{<:Integer})
+    checkbounds(A, Base.to_index(i), :)
     _resize!(cache, length(idx))
     for (k, j) in enumerate(idx)
         cache[k] = A[i, j]
@@ -212,6 +226,7 @@ function apply!!(cache::AbstractVector, ::typeof(getindex), A::AbstractMatrix,
                  i::Integer, idx::AbstractVector{Bool})
     length(idx) == size(A, 2) ||
         throw(DimensionMismatch("boolean gather mask has length $(length(idx)), expected $(size(A, 2))"))
+    checkbounds(A, Base.to_index(i), :)
     _resize!(cache, count(idx))
     k = 0
     for (j, on) in enumerate(idx)
@@ -225,15 +240,37 @@ end
 # (mul! never resizes — the same pre-sized convention `mul!` itself expects).
 apply!!(cache::AbstractVecOrMat, ::typeof(*), A, B) = (mul!(cache, A, B); cache)
 
-# A \ B → ldiv!(cache, lu(A), B). Plain dense `A` has no 3-arg `ldiv!` of its
-# own (Base's generic 3-arg form needs a `Factorization`); `lu(A)` still
-# allocates the factors, but the *solution* goes straight into `cache`.
+# Square matrices retain the LU path; other operand families delegate to the
+# allocating operation so Base chooses the appropriate solve (e.g. QR for a
+# rectangular matrix). All array solutions still require a pre-sized cache.
 apply!!(cache::AbstractVecOrMat, ::typeof(\), A, B) =
-    (ldiv!(cache, lu(A), B); cache)
+    _ldiv!(cache, A, B)
+function _ldiv!(cache, A::AbstractMatrix, B)
+    size(A, 1) == size(A, 2) || return _copy_solution!(cache, A \ B)
+    ldiv!(cache, lu(A), B)
+    cache
+end
+_ldiv!(cache, A::LU, B) = (ldiv!(cache, A, B); cache)
+_ldiv!(cache, A, B) = _copy_solution!(cache, A \ B)
 
-# A / B → same story, rotated: copy `A` into `cache`, then `rdiv!` against `lu(B)`.
+# Right division has the same square-LU fast path and allocating fallback.
 apply!!(cache::AbstractVecOrMat, ::typeof(/), A, B) =
-    (copyto!(cache, A); rdiv!(cache, lu(B)); cache)
+    _rdiv!(cache, A, B)
+function _rdiv!(cache, A, B::AbstractMatrix)
+    size(B, 1) == size(B, 2) || return _copy_solution!(cache, A / B)
+    copyto!(cache, A)
+    rdiv!(cache, lu(B))
+    cache
+end
+_rdiv!(cache, A, B::LU) = (copyto!(cache, A); rdiv!(cache, B); cache)
+_rdiv!(cache, A, B) = _copy_solution!(cache, A / B)
+
+function _copy_solution!(cache, result::AbstractArray)
+    size(cache) == size(result) || throw(DimensionMismatch("cache size $(size(cache)) does not match solution size $(size(result))"))
+    copyto!(cache, result)
+    cache
+end
+_copy_solution!(_, result) = result
 
 # --- Random ------------------------------------------------------------------
 # rand(n) / randn(n) → resize `cache` to `n`, then fill it in place.
@@ -244,8 +281,9 @@ apply!!(cache::AbstractVector, ::typeof(randn), n::Integer) =
 
 # --- Statistics --------------------------------------------------------------
 # quantile(v, p::AbstractVector) → a vector of quantiles, written into `cache`.
-# Note: `quantile!` SORTS `v` in place (the mutating contract), exactly like Base.
+# quantile! needs mutable sorting storage; only the output cache is ours to
+# mutate, so collect a private workspace as the allocating quantile call does.
 apply!!(cache::AbstractVector, ::typeof(Statistics.quantile), v, p::AbstractVector) =
-    (_resize!(cache, length(p)); Statistics.quantile!(cache, v, p); cache)
+    (_resize!(cache, length(p)); Statistics.quantile!(cache, collect(v), p); cache)
 
 end # module

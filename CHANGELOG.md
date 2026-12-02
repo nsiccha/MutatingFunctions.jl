@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.4
+
+- Cached vector `map` stops at the shortest input, matching `map`, instead of
+  returning stale or uninitialized tail entries. Non-array iterators and
+  zero collections use Base's result and the usual copy fallback.
+- Matrix gathers validate the scalar row even when the column index is empty or
+  a mask selects no columns. Invalid rows now throw before resizing the cache;
+  wrong-length masks retain their `DimensionMismatch` error.
+- Cached `quantile` preserves its input instead of sorting caller-owned data.
+  It collects a private sorting workspace, so this correction adds allocation
+  proportional to the data size while continuing to reuse the output cache.
+  Ranges and other collectable inputs now work as they do with `quantile`.
+- Cached `collect` handles iterators without a known length through Base's
+  allocating collection and the copy fallback. Sized one-dimensional inputs
+  retain the direct cache-filling path; other result shapes pass through.
+- Cached division delegates rectangular solves and non-LU operand families to
+  the ordinary allocating operation, then copies array results into the
+  pre-sized cache. Square matrices and LU factors retain their direct solve
+  path. Scalar results pass through. Public signatures and the single generic
+  forwarding-method identity are unchanged.
+
 ## 0.1.3
 
 - `apply!!(cache::AbstractVector, broadcast, f, args...)` sizes `cache` to the
