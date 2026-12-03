@@ -31,7 +31,7 @@ apply!!(c, zeros, 3)         # resize!(c, 3); fill!(c, 0); c  (reuses c)
 | `accumulate`     | `accumulate!`                   |                                                |
 | `collect`        | `copyto!` for sized iterators   | unknown-length iterators use `collect` and the copy fallback |
 | `copy`           | `copyto!`                       |                                                |
-| `broadcast`      | `broadcast!`                    | sized from the broadcast shape                 |
+| `broadcast`      | prepare once + `materialize!`   | vector cache sized from the prepared broadcast; single-pass iterators supported |
 | `getindex`       | elementwise gather              | `A[idx]` and `A[i, idx]`; integer or `Bool` mask; scalar reads, so a `SubArray`/`ReshapedArray` source is Enzyme-safe |
 | `*`              | `mul!`                          | LinearAlgebra; `cache` pre-sized               |
 | `\`              | `ldiv!` against `lu(A)` for square matrices | LinearAlgebra; other operands use `A \ B`; array result requires pre-sized `cache` |

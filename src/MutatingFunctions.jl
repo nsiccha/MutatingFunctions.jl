@@ -141,28 +141,26 @@ apply!!(cache::AbstractVector, ::typeof(copy), A) =
 # (Matrix / N-D, not just Vector) is filled with zero allocation.
 apply!!(cache::AbstractArray, ::typeof(broadcast), f::F, args::Vararg{Any,N}) where {F,N} =
     (broadcast!(f, cache, args...); cache)
-# Vector keeps the resize-to-fit convenience (an empty/mis-sized buffer grows
-# or shrinks to match), but sizes the buffer from the argument lengths directly rather than
-# materializing `Broadcast.combine_axes` — the latter allocates for ≥3-arg and
-# scalar-containing broadcasts, so skipping it keeps the pre-sized hot path (a
-# no-op `resize!`) allocation-free. `broadcast!` still validates compatibility.
-apply!!(cache::AbstractVector, ::typeof(broadcast), f::F, args::Vararg{Any,N}) where {F,N} =
-    (_resize!(cache, _broadcast_length(args...)); broadcast!(f, cache, args...); cache)
-# 1-D broadcast length, by broadcast's own rule: each argument's length along
-# the first axis of `Broadcast.broadcastable(arg)` (1 for a scalar), where a
-# length of 1 stretches to the others, so the result is the first length that
-# is not 1, else 1. `broadcast!` still rejects arguments that disagree. The
-# fold has its own name so that a leading `Int` argument is never taken for
-# the running length. It is an isbits fold, so it allocates nothing.
-@inline _broadcast_length(args::Vararg{Any,N}) where {N} = _broadcast_length_fold(1, args...)
+# Prepare the broadcast once: `broadcastable` can consume an iterator or run
+# user code. Sizing the original arguments and then calling `broadcast!` would
+# prepare them twice. Reuse Base's prepared expression for sizing and filling.
+@inline apply!!(cache::AbstractVector, ::typeof(broadcast), f::F, args::Vararg{Any,N}) where {F,N} =
+    _broadcast!(cache, Broadcast.broadcasted(f, args...))
+function _broadcast!(cache, bc)
+    _resize!(cache, _broadcast_length(bc))
+    Broadcast.materialize!(cache, bc)
+    cache
+end
+# A length of 1 stretches to the others, so use the first length that is not
+# 1, else 1. This isbits fold avoids constructing combined axes on the hot
+# path; materialize! still validates compatibility. The arguments of a
+# Broadcasted expression have already passed through broadcastable.
+@inline _broadcast_length(bc::Broadcast.Broadcasted) = _broadcast_length_fold(1, bc.args...)
+# Some broadcasted methods eagerly return a result (notably range arithmetic).
+@inline _broadcast_length(result) = _first_axis_length(axes(result))
 @inline _broadcast_length_fold(n::Int) = n
 @inline _broadcast_length_fold(n::Int, a, rest::Vararg{Any,N}) where {N} =
-    _broadcast_length_fold(n == 1 ? _broadcast_dim1(a) : n, rest...)
-@inline _broadcast_dim1(a) = _first_axis_length(axes(Broadcast.broadcastable(a)))
-# Functions and types broadcast as scalars (`broadcastable` wraps them in a
-# `Ref`); answer that without building the `Ref`, which Julia 1.12 does not
-# always elide (8-16 B per call).
-@inline _broadcast_dim1(::Union{Function,Type}) = 1
+    _broadcast_length_fold(n == 1 ? _first_axis_length(axes(a)) : n, rest...)
 @inline _first_axis_length(::Tuple{}) = 1
 @inline _first_axis_length(ax::Tuple) = length(first(ax))
 
