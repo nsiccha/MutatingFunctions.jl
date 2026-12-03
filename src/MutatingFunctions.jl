@@ -96,6 +96,29 @@ _store!(cache::AbstractVector, r::AbstractVector) = _copyto_resized!(cache, r)
 _store!(_, r) = r   # scalar / shape-mismatched result → passthrough
 
 # --- registered mutating forms (avoid the allocation entirely) ----------------
+# Dense arithmetic reuses only a matching destination; otherwise Base owns the
+# result and shape errors. The shared element type and rank leave promotion and
+# structured-array semantics on the generic fallback. These signatures also
+# coexist with ReactiveKernels' older, more specific arithmetic registrations.
+@inline _arithmetic_destination_matches(cache, args) =
+    all(a -> axes(a) == axes(cache), args)
+
+@inline function apply!!(cache::Array{T,N}, op::Union{typeof(+),typeof(-)},
+                        a::Array{T,N}, b::Array{T,N}) where {T,N}
+    _arithmetic_destination_matches(cache, (a, b)) || return op(a, b)
+    Base.broadcast!(op, cache, a, b)
+    cache
+end
+
+@inline function apply!!(cache::Array{T,N}, ::typeof(+), a::Array{T,N},
+                        b::Array{T,N}, c::Array{T,N},
+                        rest::Vararg{Array{T,N},K}) where {T,N,K}
+    args = (a, b, c, rest...)
+    _arithmetic_destination_matches(cache, args) || return +(args...)
+    Base.broadcast!(+, cache, args...)
+    cache
+end
+
 apply!!(cache::AbstractVector, ::typeof(zeros), n::Integer) =
     (_resize!(cache, n); fill!(cache, zero(eltype(cache))); cache)
 apply!!(cache::AbstractVector, ::typeof(ones), n::Integer) =

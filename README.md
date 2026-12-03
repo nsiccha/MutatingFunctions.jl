@@ -32,6 +32,7 @@ apply!!(c, zeros, 3)         # resize!(c, 3); fill!(c, 0); c  (reuses c)
 | `collect`        | `copyto!` for sized iterators   | unknown-length iterators use `collect` and the copy fallback |
 | `copy`           | `copyto!`                       |                                                |
 | `broadcast`      | prepare once + `materialize!`   | vector cache sized from the prepared broadcast; single-pass iterators supported |
+| `+` / `-`        | `broadcast!`                    | dense `Array` operands and cache with the same element type and rank; binary `+`/`-` and addition of three or more arrays |
 | `getindex`       | elementwise gather              | `A[idx]` and `A[i, idx]`; integer or `Bool` mask; scalar reads, so a `SubArray`/`ReshapedArray` source is Enzyme-safe |
 | `*`              | `mul!`                          | LinearAlgebra; `cache` pre-sized               |
 | `\`              | `ldiv!` against `lu(A)` for square matrices | LinearAlgebra; other operands use `A \ B`; array result requires pre-sized `cache` |
@@ -43,6 +44,14 @@ apply!!(c, zeros, 3)         # resize!(c, 3); fill!(c, 0); c  (reuses c)
 Unregistered functions fall back to a best-effort copy into `cache` (the
 persistent buffer is reused; `f` still allocates its result); scalar results pass
 straight through.
+
+Dense arithmetic fills and returns `cache` only when its shape matches every
+operand. Otherwise it returns the ordinary `+(args...)` or `a - b` result,
+leaving the destination unchanged, including its length. This differs from the
+generic vector copy fallback, which resizes its destination. Mixed element
+types, mixed ranks and structured arrays retain the generic fallback. As with
+other destination-passing forms, the cache must be writable output storage
+separate from inputs that the caller needs to preserve.
 
 `apply!!` is as type stable as the call it makes: every method compiles for its
 call's concrete types, so `apply!!(nothing, f, args...)` dispatches `f(args...)`
