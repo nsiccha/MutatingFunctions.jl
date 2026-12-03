@@ -513,6 +513,17 @@ end
     end
 
     @testset "registered forms still win over the forwarding methods" begin
+        # Dense arithmetic shares type/rank parameters between every operand;
+        # use concrete signatures rather than the independent bounds below.
+        arithmetic_forms = Set{Method}()
+        for (op, n) in ((+, 2), (-, 2), (+, 3), (+, 4), (+, 9))
+            signature = (V, typeof(op), ntuple(_ -> V, n)...)
+            m = which(apply!!, Tuple{signature...})
+            @test m !== which(apply!!, Tuple{Any,Any,Vararg{Any}})
+            @test specialized(apply!!, signature...)
+            push!(arithmetic_forms, m)
+        end
+        @test length(arithmetic_forms) == 2
         # A representative call for each registered form (type variables at their
         # bound, `Any` as `Float64`, varargs expanded to 1-3 arguments) must still
         # dispatch to that form, not to a forwarding method.
@@ -520,6 +531,7 @@ end
         nforms = 0
         for m in methods(apply!!)
             m.module === MutatingFunctions || continue
+            m in arithmetic_forms && continue
             ps = collect(Base.unwrap_unionall(m.sig).parameters)[2:end]
             ps[2] isa TypeVar && continue                      # a forwarding method
             nforms += 1

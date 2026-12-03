@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.6
+
+- Register dense-array addition and subtraction directly in MutatingFunctions,
+  making the reusable-buffer forms available without ReactiveKernels. Binary
+  `+`/`-` and addition of three or more arrays fill a destination of matching
+  element type, rank and shape with `broadcast!`. A shape mismatch returns the
+  ordinary arithmetic result without resizing or modifying the destination.
+  Mixed types/ranks and structured arrays retain the generic fallback. The new
+  registrations coexist with the older ReactiveKernels extension methods.
+
 ## 0.1.5
 
 - Cached vector `broadcast` prepares its arguments once, then uses that same
