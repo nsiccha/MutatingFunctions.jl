@@ -87,8 +87,12 @@ function apply!! end
 # used since it was added; every resize-to-fit form now shares it.
 @inline _resize!(cache, n) = (length(cache) == n || resize!(cache, n); cache)
 
-_store!(cache::AbstractVector, r::AbstractVector) =
-    (_resize!(cache, length(r)); copyto!(cache, r); cache)
+# Copy a sized source into a vector destination. Callers decide which source
+# shapes and iterator traits can use this path; the copy itself is shared.
+_copyto_resized!(cache, source) =
+    (_resize!(cache, length(source)); copyto!(cache, source); cache)
+
+_store!(cache::AbstractVector, r::AbstractVector) = _copyto_resized!(cache, r)
 _store!(_, r) = r   # scalar / shape-mismatched result → passthrough
 
 # --- registered mutating forms (avoid the allocation entirely) ----------------
@@ -114,9 +118,9 @@ _map!(cache, f::F, cs::Vararg{Any,N}) where {F,N} = _store!(cache, map(f, cs...)
 # `sort`/`reverse` have no direct 2-buffer mutating form — copy into `cache`,
 # then mutate `cache` in place with the `!` counterpart.
 apply!!(cache::AbstractVector, ::typeof(sort), A; kwargs...) =
-    (_resize!(cache, length(A)); copyto!(cache, A); sort!(cache; kwargs...); cache)
+    (_copyto_resized!(cache, A); sort!(cache; kwargs...); cache)
 apply!!(cache::AbstractVector, ::typeof(reverse), A) =
-    (_resize!(cache, length(A)); copyto!(cache, A); reverse!(cache); cache)
+    (_copyto_resized!(cache, A); reverse!(cache); cache)
 
 # `cumsum`/`cumprod`/`accumulate` have a genuine 2-buffer mutating form — no copy needed.
 apply!!(cache::AbstractVector, ::typeof(cumsum), A; kwargs...) =
@@ -131,10 +135,10 @@ apply!!(cache::AbstractVector, ::typeof(accumulate), op::F, A; kwargs...) where 
 apply!!(cache::AbstractVector, ::typeof(collect), itr) =
     _collect!(cache, itr, Base.IteratorSize(typeof(itr)))
 _collect!(cache, itr, ::Union{Base.HasLength,Base.HasShape{1}}) =
-    (_resize!(cache, length(itr)); copyto!(cache, itr); cache)
+    _copyto_resized!(cache, itr)
 _collect!(cache, itr, _) = _store!(cache, collect(itr))
 apply!!(cache::AbstractVector, ::typeof(copy), A) =
-    (_resize!(cache, length(A)); copyto!(cache, A); cache)
+    _copyto_resized!(cache, A)
 
 # `broadcast` materializes straight into `cache`. `broadcast!` writes in place
 # and validates the shape itself, so a correctly-sized `cache` of *any* rank
