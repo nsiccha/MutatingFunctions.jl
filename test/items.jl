@@ -150,6 +150,58 @@
     end
 end
 
+@testitem "MutatingFunctions broadcast prepares inputs once" begin
+    using MutatingFunctions, Test, Random
+
+    # Single-pass iterators must be consumed just as they are by Base. Exercise
+    # either argument position, singleton expansion and empty results.
+    for data in (Int[], [2], [1, 2, 3]), prefix in ((), (10,), ([10],))
+        expected = broadcast(+, prefix..., Iterators.Stateful(data))
+        for cache in (Int[], fill(-999, 5), view(fill(-999, length(data) + 2), 2:length(data)+1))
+            @test apply!!(cache, broadcast, +, prefix..., Iterators.Stateful(data)) === cache
+            @test cache == expected
+        end
+    end
+
+    # A reusable generator can return wrong values as well as perform extra
+    # work if it is collected once for sizing and again for filling.
+    visits = Ref(0)
+    generated = ((visits[] += 1) for _ in 1:3)
+    @test apply!!(Int[], broadcast, +, generated, 10) == [11, 12, 13]
+    @test visits[] == 3
+
+    # Preserve the RNG state after evaluating an iterator with random values.
+    expected_rng = Xoshiro(42)
+    actual_rng = Xoshiro(42)
+    expected = broadcast(abs, (randn(expected_rng) for _ in 1:4))
+    @test apply!!(Float64[], broadcast, abs, (randn(actual_rng) for _ in 1:4)) == expected
+    @test rand(actual_rng) == rand(expected_rng)
+
+    struct CountedBroadcastable{T}
+        data::T
+        calls::Base.RefValue{Int}
+    end
+    function Base.Broadcast.broadcastable(x::CountedBroadcastable)
+        x.calls[] += 1
+        x.data
+    end
+    data = [1, 2, 3]
+    calls = Ref(0)
+    @test apply!!(Int[], broadcast, +, CountedBroadcastable(data, calls), 10) == [11, 12, 13]
+    @test calls[] == 1
+    @test data == [1, 2, 3]
+
+    # Base may optimize a broadcast into an eager range instead of Broadcasted.
+    cache = Int[]
+    @test apply!!(cache, broadcast, +, 1:4, 10) === cache
+    @test cache == broadcast(+, 1:4, 10)
+    @test apply!!(cache, broadcast, +, 1:0, 10) === cache
+    @test isempty(cache)
+    nested = Base.Broadcast.broadcasted(+, data, 10)
+    @test apply!!(cache, broadcast, *, nested, 2) === cache
+    @test cache == broadcast(*, nested, 2)
+end
+
 @testitem "MutatingFunctions map and empty gather semantics" begin
     using MutatingFunctions, Test
 

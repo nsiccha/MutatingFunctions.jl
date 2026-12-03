@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.5
+
+- Cached vector `broadcast` prepares its arguments once, then uses that same
+  broadcast for sizing and filling the cache. Single-pass iterators now work,
+  and generators and custom `broadcastable` methods are no longer evaluated
+  twice. This also preserves RNG state when an iterator draws random values.
+  Array broadcasts retain the allocation-free pre-sized path, and Base's
+  eager broadcast results (such as range arithmetic) remain supported.
+
 ## 0.1.4
 
 - Cached vector `map` stops at the shortest input, matching `map`, instead of
