@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.7
+
+- Dense addition and subtraction reuse the destination only when Julia infers
+  the same concrete element type. Date differences and Boolean sums keep their
+  ordinary result types even with a cache matching the inputs.
+- Check both operand and cache dimensions before copying for square matrix
+  and LU right division. A mismatch raises `DimensionMismatch` and leaves the
+  cache unchanged.
+- Preserve unread values in overlapping vector broadcasts, maps and gathers,
+  including gathers where the indices share storage with the destination.
+- Use the broadcast's own axes to decide whether to reuse a cache. A previous
+  result's shape can no longer expand a singleton dimension.
+- Keep the direct vector paths for `map` and `copy` on vector inputs. Other
+  inputs retain Julia's result shape and dimension checks.
+
 ## 0.1.6
 
 - Register dense-array addition and subtraction directly in MutatingFunctions,
