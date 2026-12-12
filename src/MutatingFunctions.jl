@@ -13,8 +13,9 @@ Evaluate `f(args...; kwargs...)`, optionally reusing `cache` as preallocated
 storage for the result.
 
 - `cache === nothing` → the ordinary allocating call `f(args...; kwargs...)`.
-- otherwise → the *mutating* counterpart of `f`, writing the result into `cache`
-  (resizing / filling in place) and returning the filled `cache`.
+- otherwise → use the *mutating* counterpart when possible. Always use the
+  returned value. For example, dense arithmetic returns the ordinary result
+  when the shape or inferred element type does not match the cache.
 
 `apply!!` is to mutation what `InverseFunctions.inverse` is to inversion: a small
 registry mapping an allocating function to its cache-filling form. Register a new
@@ -100,12 +101,14 @@ _store!(_, r) = r   # scalar / shape-mismatched result → passthrough
 # result and shape errors. The shared element type and rank leave promotion and
 # structured-array semantics on the generic fallback. These signatures also
 # coexist with ReactiveKernels' older, more specific arithmetic registrations.
-@inline _arithmetic_destination_matches(cache, args) =
+# Equal input types do not imply equal output types (e.g. Date - Date).
+@inline _arithmetic_destination_matches(cache, op, args) =
+    isconcretetype(eltype(cache)) && Broadcast.combine_eltypes(op, args) === eltype(cache) &&
     all(a -> axes(a) == axes(cache), args)
 
 @inline function apply!!(cache::Array{T,N}, op::Union{typeof(+),typeof(-)},
                         a::Array{T,N}, b::Array{T,N}) where {T,N}
-    _arithmetic_destination_matches(cache, (a, b)) || return op(a, b)
+    _arithmetic_destination_matches(cache, op, (a, b)) || return op(a, b)
     Base.broadcast!(op, cache, a, b)
     cache
 end
@@ -114,7 +117,7 @@ end
                         b::Array{T,N}, c::Array{T,N},
                         rest::Vararg{Array{T,N},K}) where {T,N,K}
     args = (a, b, c, rest...)
-    _arithmetic_destination_matches(cache, args) || return +(args...)
+    _arithmetic_destination_matches(cache, +, args) || return +(args...)
     Base.broadcast!(+, cache, args...)
     cache
 end
@@ -128,14 +131,22 @@ apply!!(cache::AbstractVector, ::typeof(fill), v, n::Integer) =
 apply!!(cache::AbstractVector, ::typeof(map), f::F, cs::Vararg{Any,N}) where {F,N} =
     _map!(cache, f, cs...)
 
-# Vector map stops at the shortest input. Sizing from only the first one can
-# leave a stale (or uninitialized) tail because map! stops before filling it.
-function _map!(cache, f::F, c::AbstractArray, cs::Vararg{AbstractArray,N}) where {F,N}
-    _resize!(cache, minimum(length, (c, cs...)))
+# A pointwise read of the same, unchanged vector is safe. Other views may
+# shift the read order or refer to the same storage more than once.
+@inline _unsafe_overlap(cache, a, n) =
+    !(cache === a && cache isa Union{StridedVector,BitVector} && length(cache) == n) &&
+    Base.mightalias(cache, a)
+
+# Only vectors always follow the shortest-input rule. Let map choose the
+# result shape and check compatibility for other collections.
+function _map!(cache, f::F, c::AbstractVector, cs::Vararg{AbstractVector,N}) where {F,N}
+    inputs = (c, cs...)
+    n = minimum(length, inputs)
+    any(a -> _unsafe_overlap(cache, a, n), inputs) && return _store!(cache, map(f, inputs...))
+    _resize!(cache, n)
     map!(f, cache, c, cs...)
     cache
 end
-# Base owns non-array iterator semantics and the zero-collection map(f).
 _map!(cache, f::F, cs::Vararg{Any,N}) where {F,N} = _store!(cache, map(f, cs...))
 
 # `sort`/`reverse` have no direct 2-buffer mutating form — copy into `cache`,
@@ -160,36 +171,40 @@ apply!!(cache::AbstractVector, ::typeof(collect), itr) =
 _collect!(cache, itr, ::Union{Base.HasLength,Base.HasShape{1}}) =
     _copyto_resized!(cache, itr)
 _collect!(cache, itr, _) = _store!(cache, collect(itr))
-apply!!(cache::AbstractVector, ::typeof(copy), A) =
+apply!!(cache::AbstractVector, ::typeof(copy), A::AbstractVector) =
     _copyto_resized!(cache, A)
 
-# `broadcast` materializes straight into `cache`. `broadcast!` writes in place
-# and validates the shape itself, so a correctly-sized `cache` of *any* rank
-# (Matrix / N-D, not just Vector) is filled with zero allocation.
-apply!!(cache::AbstractArray, ::typeof(broadcast), f::F, args::Vararg{Any,N}) where {F,N} =
-    (broadcast!(f, cache, args...); cache)
 # Prepare the broadcast once: `broadcastable` can consume an iterator or run
-# user code. Sizing the original arguments and then calling `broadcast!` would
-# prepare them twice. Reuse Base's prepared expression for sizing and filling.
-@inline apply!!(cache::AbstractVector, ::typeof(broadcast), f::F, args::Vararg{Any,N}) where {F,N} =
+# user code. Check its natural axes before materialize! can expand singleton
+# dimensions to fill a destination left over from an earlier call.
+@inline apply!!(cache::AbstractArray, ::typeof(broadcast), f::F, args::Vararg{Any,N}) where {F,N} =
     _broadcast!(cache, Broadcast.broadcasted(f, args...))
 function _broadcast!(cache, bc)
-    _resize!(cache, _broadcast_length(bc))
+    axes(cache) == axes(bc) || return Broadcast.materialize(bc)
     Broadcast.materialize!(cache, bc)
     cache
 end
-# A length of 1 stretches to the others, so use the first length that is not
-# 1, else 1. This isbits fold avoids constructing combined axes on the hot
-# path; materialize! still validates compatibility. The arguments of a
-# Broadcasted expression have already passed through broadcastable.
-@inline _broadcast_length(bc::Broadcast.Broadcasted) = _broadcast_length_fold(1, bc.args...)
-# Some broadcasted methods eagerly return a result (notably range arithmetic).
-@inline _broadcast_length(result) = _first_axis_length(axes(result))
-@inline _broadcast_length_fold(n::Int) = n
-@inline _broadcast_length_fold(n::Int, a, rest::Vararg{Any,N}) where {N} =
-    _broadcast_length_fold(n == 1 ? _first_axis_length(axes(a)) : n, rest...)
-@inline _first_axis_length(::Tuple{}) = 1
-@inline _first_axis_length(ax::Tuple) = length(first(ax))
+function _broadcast!(cache::AbstractVector, bc)
+    ax = axes(bc)
+    length(ax) > 1 && return Broadcast.materialize(bc)
+    n = isempty(ax) ? 1 : length(first(ax))
+    # Base protects reads during materialize!, too late if resizing changed
+    # the inputs. Evaluate the prepared expression first in that case.
+    if _unsafe_overlap(cache, bc, n)
+        # An eager broadcast can already be a view into the cache.
+        result = Base.unalias(cache, Broadcast.materialize(bc))
+        Broadcast.materialize!(_resize!(cache, n), result)
+    else
+        Broadcast.materialize!(_resize!(cache, n), bc)
+    end
+    cache
+end
+@inline _unsafe_overlap(cache, bc::Broadcast.Broadcasted, n) =
+    any(a -> _unsafe_overlap(cache, a, n), bc.args)
+# Ref(c, i) reads one element repeatedly. Ref(c) exposes the whole vector
+# to the scalar function, which can read its elements in any order.
+@inline _unsafe_overlap(cache, a::Base.RefArray, n) = Base.mightalias(cache, a.x)
+@inline _unsafe_overlap(cache, a::Base.RefValue, n) = isassigned(a) && Base.mightalias(cache, a[])
 
 # `getindex` gather (`A[idx]`, e.g. the `b[group]` gather ubiquitous in
 # hierarchical models). Read the gather ELEMENTWISE from `A` rather than
@@ -204,7 +219,9 @@ end
 # boolean mask sizes from `count(idx)` and streams the selected elements (its
 # output length is the number of set bits, NOT `length(idx)`). Both keep the
 # resize-to-fit convenience of the other vector forms.
+@inline _gather_overlaps(cache, A, idx) = Base.mightalias(cache, A) || Base.mightalias(cache, idx)
 function apply!!(cache::AbstractVector, ::typeof(getindex), A, idx::AbstractVector{<:Integer})
+    _gather_overlaps(cache, A, idx) && return _store!(cache, A[idx])
     _resize!(cache, length(idx))
     for (i, j) in enumerate(idx)
         cache[i] = A[j]
@@ -214,6 +231,7 @@ end
 function apply!!(cache::AbstractVector, ::typeof(getindex), A, idx::AbstractVector{Bool})
     length(idx) == length(A) ||
         throw(DimensionMismatch("boolean gather mask has length $(length(idx)), expected $(length(A))"))
+    _gather_overlaps(cache, A, idx) && return _store!(cache, A[idx])
     _resize!(cache, count(idx))
     k = 0
     for (i, on) in enumerate(idx)
@@ -241,6 +259,7 @@ end
 function apply!!(cache::AbstractVector, ::typeof(getindex), A::AbstractMatrix,
                  i::Integer, idx::AbstractVector{<:Integer})
     checkbounds(A, Base.to_index(i), :)
+    _gather_overlaps(cache, A, idx) && return _store!(cache, A[i, idx])
     _resize!(cache, length(idx))
     for (k, j) in enumerate(idx)
         cache[k] = A[i, j]
@@ -252,6 +271,7 @@ function apply!!(cache::AbstractVector, ::typeof(getindex), A::AbstractMatrix,
     length(idx) == size(A, 2) ||
         throw(DimensionMismatch("boolean gather mask has length $(length(idx)), expected $(size(A, 2))"))
     checkbounds(A, Base.to_index(i), :)
+    _gather_overlaps(cache, A, idx) && return _store!(cache, A[i, idx])
     _resize!(cache, count(idx))
     k = 0
     for (j, on) in enumerate(idx)
@@ -281,17 +301,22 @@ _ldiv!(cache, A, B) = _copy_solution!(cache, A \ B)
 # Right division has the same square-LU fast path and allocating fallback.
 apply!!(cache::AbstractVecOrMat, ::typeof(/), A, B) =
     _rdiv!(cache, A, B)
-function _rdiv!(cache, A, B::AbstractMatrix)
+function _rdiv!(cache, A::AbstractMatrix, B::Union{AbstractMatrix,LU})
     size(B, 1) == size(B, 2) || return _copy_solution!(cache, A / B)
+    size(A, 2) == size(B, 2) ||
+        throw(DimensionMismatch("right division requires equal column counts, got $(size(A, 2)) and $(size(B, 2))"))
+    _check_solution_size(cache, A)
+    factors = B isa LU ? B : lu(B)
     copyto!(cache, A)
-    rdiv!(cache, lu(B))
+    rdiv!(cache, factors)
     cache
 end
-_rdiv!(cache, A, B::LU) = (copyto!(cache, A); rdiv!(cache, B); cache)
 _rdiv!(cache, A, B) = _copy_solution!(cache, A / B)
 
-function _copy_solution!(cache, result::AbstractArray)
+_check_solution_size(cache, result) =
     size(cache) == size(result) || throw(DimensionMismatch("cache size $(size(cache)) does not match solution size $(size(result))"))
+function _copy_solution!(cache, result::AbstractArray)
+    _check_solution_size(cache, result)
     copyto!(cache, result)
     cache
 end

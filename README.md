@@ -9,7 +9,8 @@ apply!!(cache, f, args...; kwargs...)
 ```
 
 - `cache === nothing` → the ordinary allocating call `f(args...)`.
-- otherwise → reuse `cache` as preallocated storage, returning the filled `cache`.
+- otherwise → reuse `cache` when possible. Always use the returned value, which
+  can be a new result if the cache is unsuitable.
 
 ```julia
 apply!!(nothing, zeros, 3)   # zeros(3)                      (allocates)
@@ -23,20 +24,20 @@ apply!!(c, zeros, 3)         # resize!(c, 3); fill!(c, 0); c  (reuses c)
 | ---------------- | ------------------------------- | ---------------------------------------------- |
 | `zeros` / `ones` | `fill!` cache with `zero`/`one` | eltype taken from `cache`                      |
 | `fill`           | `fill!` cache                   |                                                |
-| `map`            | `map!` for arrays               | sizes to the shortest input; other inputs use `map` and the copy fallback |
+| `map`            | `map!` for vectors              | sizes to the shortest vector. Other inputs use `map` and the copy fallback |
 | `sort`           | copy + `sort!`                  | no 2-buffer form; copies into `cache` first    |
 | `reverse`        | copy + `reverse!`               | no 2-buffer form; copies into `cache` first    |
 | `cumsum`         | `cumsum!`                       |                                                |
 | `cumprod`        | `cumprod!`                      |                                                |
 | `accumulate`     | `accumulate!`                   |                                                |
 | `collect`        | `copyto!` for sized iterators   | unknown-length iterators use `collect` and the copy fallback |
-| `copy`           | `copyto!`                       |                                                |
-| `broadcast`      | prepare once + `materialize!`   | vector cache sized from the prepared broadcast; single-pass iterators supported |
-| `+` / `-`        | `broadcast!`                    | dense `Array` operands and cache with the same element type and rank; binary `+`/`-` and addition of three or more arrays |
+| `copy`           | `copyto!` for vectors           | pass `vec(A)` for a flat copy of a matrix       |
+| `broadcast`      | prepare once + `materialize!`   | resizes vector caches. Other caches must match the result axes for reuse |
+| `+` / `-`        | `broadcast!`                    | binary dense-array `+`/`-` and addition of three or more arrays |
 | `getindex`       | elementwise gather              | `A[idx]` and `A[i, idx]`; integer or `Bool` mask; scalar reads, so a `SubArray`/`ReshapedArray` source is Enzyme-safe |
 | `*`              | `mul!`                          | LinearAlgebra; `cache` pre-sized               |
 | `\`              | `ldiv!` against `lu(A)` for square matrices | LinearAlgebra; other operands use `A \ B`; array result requires pre-sized `cache` |
-| `/`              | copy + `rdiv!` against `lu(B)` for square matrices | LinearAlgebra; other operands use `A / B`; array result requires pre-sized `cache` |
+| `/`              | copy + `rdiv!` for a matrix divided by a square matrix or its LU factorization | checks operand and cache dimensions first. Other operands use `A / B`. Array results require a pre-sized `cache` |
 | `rand`           | `rand!`                         | Random                                         |
 | `randn`          | `randn!`                        | Random                                         |
 | `quantile`       | `quantile!` on a private copy   | Statistics; preserves `v`, allocating sorting workspace while reusing the output cache |
@@ -45,13 +46,27 @@ Unregistered functions fall back to a best-effort copy into `cache` (the
 persistent buffer is reused; `f` still allocates its result); scalar results pass
 straight through.
 
-Dense arithmetic fills and returns `cache` only when its shape matches every
-operand. Otherwise it returns the ordinary `+(args...)` or `a - b` result,
-leaving the destination unchanged, including its length. This differs from the
-generic vector copy fallback, which resizes its destination. Mixed element
-types, mixed ranks and structured arrays retain the generic fallback. As with
-other destination-passing forms, the cache must be writable output storage
-separate from inputs that the caller needs to preserve.
+## When a cache can be reused
+
+For dense arithmetic with `Array` inputs and cache of the same rank and element
+type, reuse requires matching axes and a matching concrete inferred result
+element type. Otherwise the ordinary result is returned and the cache stays
+unchanged. For example, adding two Boolean vectors returns an integer vector
+even with a Boolean cache. Mixed element types, mixed ranks and structured
+arrays retain the generic copy fallback, which can resize a vector and
+convert elements.
+
+Broadcast uses the axes determined by the inputs. A cache from a previous
+`2 × 3` result stays untouched when the next result has size `2 × 1`. Use
+`broadcast!` directly to expand a singleton dimension across a larger destination.
+
+The cache must be writable and separate from any input you want to keep.
+Vector `map`, `broadcast` and the registered gathers protect unread array
+elements when storage overlaps. This can require a temporary result. For
+example, `apply!!(c, getindex, c, [3, 1])` on `c = [10, 20, 30]` reads both
+original values before shrinking `c` to `[30, 10]`.
+
+## Dispatch
 
 `apply!!` is as type stable as the call it makes: every method compiles for its
 call's concrete types, so `apply!!(nothing, f, args...)` dispatches `f(args...)`

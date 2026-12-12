@@ -1,5 +1,5 @@
 @testitem "Dense arithmetic destination reuse and Base parity" begin
-    using MutatingFunctions, Test
+    using MutatingFunctions, Test, Dates
 
     @testset "rank, arity, empties and ownership" begin
         for dims in ((), (3,), (2, 3), (2, 1, 3), (0,), (2, 0), (0, 2, 3)),
@@ -52,6 +52,37 @@
         @test isequal(apply!!(zeros(4), -, args[1:2]...), -(args[1:2]...))
     end
 
+    @testset "matching input types can produce a different element type" begin
+        for dims in ((), (3,), (2, 1), (2, 1, 2), (2, 0)),
+                (op, values, sentinel) in ((-, (Date(2026), Date(2025)), Date(1998)),
+                                          (-, ('b', 'a'), 'x'),
+                                          (+, (true, true), false),
+                                          (+, (true, true, true, true), false))
+            args = map(x -> fill(x, dims), values)
+            cache = fill(sentinel, dims)
+            expected = op(args...)
+            result = apply!!(cache, op, args...)
+            @test typeof(result) === typeof(expected)
+            @test isequal(result, expected)
+            @test result !== cache
+            @test cache == fill(sentinel, dims)
+        end
+
+        # Abstract element types need not identify the concrete result type.
+        cache = Number[-1, -1]
+        a = Number[1, 2]
+        result = apply!!(cache, +, a, a)
+        @test result !== cache
+        @test result == a + a
+        @test typeof(result) === typeof(a + a)
+        @test cache == Number[-1, -1]
+
+        alloc_add(c, a, b) = @allocated apply!!(c, +, a, b)
+        c, a, b = zeros(8), ones(8), ones(8)
+        alloc_add(c, a, b)
+        @test alloc_add(c, a, b) == 0
+    end
+
     @testset "promotion and conversion stay on the existing fallback" begin
         generic = which(apply!!, Tuple{Any,Any,Vararg{Any}})
         for (op, n) in ((+, 2), (-, 2), (+, 3), (+, 4), (+, 9))
@@ -66,9 +97,6 @@
         @test_throws InexactError apply!!(Int[], +, [1, 2], [0.5, 1.5])
         @test_throws MethodError apply!!(zeros(2), -, ones(2), ones(2), ones(2))
 
-        # Same-type destinations retain broadcast!'s conversion errors, as
-        # the source adapters do (Bool + Bool has an Int result).
-        @test_throws InexactError apply!!(fill(false, 2), +, fill(true, 2), fill(true, 2))
         view_input = view(ones(3), 1:2)
         @test which(apply!!, Tuple{Vector{Float64},typeof(+),typeof(view_input),Vector{Float64}}) === generic
         @test which(apply!!, Tuple{Matrix{Float64},typeof(+),Vector{Float64},Matrix{Float64}}) === generic
