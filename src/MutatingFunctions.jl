@@ -192,12 +192,15 @@ end
 
 # ReactiveKernels up to 0.2.144 defines the next three forms itself, for exactly
 # these argument types. Precompilation rejects a second method with the same
-# signature, so each form here also accepts this private type in place of its
+# signature, so each form here also accepts a private type in place of its
 # function. That makes the signature wider, and the older package's method wins
-# when both are loaded. Drop it once no supported ReactiveKernels has them.
-struct _Coexist end
+# when both are loaded. Each form has a type of its own: with a shared one,
+# unary `-` and `permutedims` of a matrix would be ambiguous. Drop it once no
+# supported ReactiveKernels has them.
+struct _Coexist{F} end
+const _OrCoexist{F} = Union{F,_Coexist{F}}
 
-@inline function apply!!(cache::Array{T,N}, ::Union{typeof(-),_Coexist},
+@inline function apply!!(cache::Array{T,N}, ::_OrCoexist{typeof(-)},
                         a::Array{T,N}) where {T,N}
     _arithmetic_destination_matches(cache, -, (a,)) || return -a
     Base.broadcast!(-, cache, a)
@@ -206,7 +209,7 @@ end
 
 # `A + λ * I`, as LinearAlgebra computes it: a copy of `A` with `λ` added along
 # the diagonal. Another shape is left to Base, for its error.
-@inline function apply!!(cache::Matrix{T}, ::Union{typeof(+),_Coexist}, A::Matrix{T},
+@inline function apply!!(cache::Matrix{T}, ::_OrCoexist{typeof(+)}, A::Matrix{T},
                         J::UniformScaling) where {T}
     Base.promote_op(+, T, typeof(J)) === T && size(A, 1) == size(A, 2) &&
         size(cache) == size(A) && !Base.mightalias(cache, A) || return A + J
@@ -223,7 +226,7 @@ end
 const _VectorView = Base.FastContiguousSubArray{<:Any,1,<:Vector}
 const _DenseMatrix = Union{Matrix,Base.ReshapedArray{<:Any,2,<:_VectorView}}
 
-@inline function apply!!(cache::Matrix{T}, ::Union{typeof(permutedims),_Coexist},
+@inline function apply!!(cache::Matrix{T}, ::_OrCoexist{typeof(permutedims)},
                         A::_DenseMatrix) where {T}
     eltype(A) === T && size(cache) == reverse(size(A)) &&
         !Base.mightalias(cache, A) || return permutedims(A)
