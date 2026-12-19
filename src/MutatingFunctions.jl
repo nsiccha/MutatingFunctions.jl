@@ -244,7 +244,7 @@ end
 
 # Copy between arrays of equal length that share no memory, one element at a
 # time. With `copyto!` from a view, Enzyme's reverse pass allocates on every call
-# on Julia 1.13: 160 bytes per copy in a ReactiveKernels gradient.
+# on Julia 1.12 and 1.13: 240 and 160 bytes per copy in a ReactiveKernels gradient.
 @inline function _copy_elements!(dest::Array, source)
     for i in 1:length(source)
         @inbounds dest[i] = source[i]

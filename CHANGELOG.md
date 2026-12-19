@@ -8,8 +8,9 @@
   A cache of another size or element type, or one that shares memory with the
   matrix, stays unchanged and the ordinary result is returned.
 - `copy` of a contiguous `Vector` view copies element by element. With
-  `copyto!` from a view, Enzyme's reverse pass allocates on every call on
-  Julia 1.13: 160 bytes per copy in a ReactiveKernels gradient.
+  `copyto!` from a view, Enzyme's reverse pass allocates on every call: 240
+  bytes per copy on Julia 1.12 and 160 on Julia 1.13 in a ReactiveKernels
+  gradient, though none on Julia 1.10.
 - ReactiveKernels 0.2.148 still defines these four methods itself. Both packages
   load together, and its methods win for the argument types it names.
 
