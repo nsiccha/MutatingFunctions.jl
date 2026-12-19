@@ -196,7 +196,7 @@ end
     cache
 end
 
-# ReactiveKernels up to 0.2.144 defines the next three forms itself, for exactly
+# ReactiveKernels 0.2.148 defines the next three forms itself, for exactly
 # these argument types. Precompilation rejects a second method with the same
 # signature, so each form here also accepts a private type in place of its
 # function. That makes the signature wider, and the older package's method wins
@@ -243,8 +243,8 @@ const _DenseMatrix = Union{Matrix,Base.ReshapedArray{<:Any,2,<:_VectorView}}
 end
 
 # Copy between arrays of equal length that share no memory, one element at a
-# time. `copyto!` from a view iterates over paired index ranges, which Enzyme's
-# reverse pass stores on every call.
+# time. With `copyto!` from a view, Enzyme's reverse pass allocates on every call
+# on Julia 1.13: 160 bytes per copy in a ReactiveKernels gradient.
 @inline function _copy_elements!(dest::Array, source)
     for i in 1:length(source)
         @inbounds dest[i] = source[i]

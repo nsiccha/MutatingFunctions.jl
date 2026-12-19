@@ -7,9 +7,10 @@
   `permutedims` of a `Matrix` or of a contiguous `Vector` view reshaped to one.
   A cache of another size or element type, or one that shares memory with the
   matrix, stays unchanged and the ordinary result is returned.
-- `copy` of a contiguous `Vector` view copies element by element, because
-  Enzyme's reverse pass allocates on every call for `copyto!` from a view.
-- ReactiveKernels up to 0.2.144 defines these four methods itself. Both packages
+- `copy` of a contiguous `Vector` view copies element by element. With
+  `copyto!` from a view, Enzyme's reverse pass allocates on every call on
+  Julia 1.13: 160 bytes per copy in a ReactiveKernels gradient.
+- ReactiveKernels 0.2.148 still defines these four methods itself. Both packages
   load together, and its methods win for the argument types it names.
 
 ## 0.1.9

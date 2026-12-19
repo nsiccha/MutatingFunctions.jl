@@ -9,7 +9,7 @@ const mf_arithmetic_methods = Set(
     which(apply!!, Tuple{Vector{Float64},typeof(op),ntuple(_ -> Vector{Float64}, n)...})
     for (op, n) in ((+, 2), (-, 2), (+, 3), (+, 4), (+, 9)))
 
-# The calls ReactiveKernels up to 0.2.144 has a method of its own for.
+# The calls ReactiveKernels 0.2.148 has a method of its own for.
 using LinearAlgebra
 const former_rk_calls = let p = collect(1.0:6.0), A = [1.0 2.0; 3.0 4.0]
     [(zeros(2, 2), +, (A, 2.5I)), (zeros(2, 2), -, (A,)), (zeros(2, 2), permutedims, (A,)),
