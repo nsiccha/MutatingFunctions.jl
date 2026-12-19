@@ -479,6 +479,15 @@ end
 
     struct Step end            # a callable struct, like a ReactiveKernels step
     (::Step)(xs...; kwargs...) = first(xs)
+    # Callees without a splat of their own, which Julia could inline into
+    # `apply!!`. `Wide` reads its last argument, `PickConvert` a function and a type.
+    struct Wide end
+    @generated (::Wide)(args::Vararg{Any,N}) where {N} = :(getfield(args, N) .+ N)
+    @generated Core.kwcall(kws::NamedTuple, ::Wide, args::Vararg{Any,N}) where {N} =
+        :(getfield(args, N) .* kws.s)
+    struct PickConvert end
+    (::PickConvert)(args::Vararg{Any,N}) where {N} =
+        convert(getfield(args, 4), getfield(args, 2)(getfield(args, 5), 1.0))
     V, I, M = Vector{Float64}, Vector{Int}, Matrix{Float64}
     forward(f, args...; kwargs...) = f(args...; kwargs...)   # the 0.1.0 spelling
 
@@ -496,9 +505,41 @@ end
     arrays(n) = ntuple(k -> isodd(k) ? V : I, n)
     mixed(n) = ntuple(k -> (V, typeof(+), I, Type{Float64}, Float64, typeof(sin), Step, M)[mod1(k, 8)], n)
     @testset "apply!!(nothing | cache, f, args...), with and without keywords" begin
-        for C in (Nothing, V), F in (Step, typeof(sum)), args in (arrays.(0:10)..., mixed.(1:12)...)
+        for C in (Nothing, V), F in (Step, typeof(sum)),
+                args in (arrays.(0:10)..., mixed.(1:12)..., arrays(40), mixed(40))
             @test specialized(apply!!, C, F, args...)
             @test specialized(apply!!, C, F, args...; kw=true)
+        end
+    end
+
+    # Julia only expands a splat of up to 32 values; a longer one stays a
+    # `Core._apply_iterate` call, dispatched at run time (snag
+    # `generic-apply-di-8a442da6`). Before optimization every splat is such a
+    # call, so checking that body too does not depend on Julia's limit.
+    @testset "no run-time splat at any number of arguments" begin
+        apply_iterate = (Core._apply_iterate, GlobalRef(Core, :_apply_iterate))
+        issplat(x) = x isa Expr && (x.head === :(=) ? issplat(x.args[2]) :
+                                    x.head === :call && x.args[1] in apply_iterate)
+        splats(f, argtypes...; optimize=true) =
+            count(issplat, only(code_typed(f, argtypes; optimize)).first.code)
+        wide, kws = Wide(), typeof((; s=2.0))
+        @test splats(forward_n, Wide, arrays(33)...; optimize=false) == 1   # control
+        for n in (1, 32, 33, 40, 100), C in (Nothing, V, M), optimize in (false, true)
+            @test splats(apply!!, C, Wide, arrays(n)...; optimize) == 0
+            @test splats(Core.kwcall, kws, typeof(apply!!), C, Wide, arrays(n)...; optimize) == 0
+        end
+        for n in (1, 32, 33, 40, 100)
+            args = ntuple(i -> [Float64(i)], n)
+            c = zeros(3)
+            @test apply!!(nothing, wide, args...) == [2.0n]
+            @test apply!!(c, wide, args...) === c && c == [2.0n]
+            @test apply!!(nothing, wide, args...; s=3) == [3.0n]
+            @test apply!!(c, wide, args...; s=3) === c && c == [3.0n]
+            @test all(i -> args[i] == [Float64(i)], 1:n)
+        end
+        # Function- and type-valued arguments keep their exact types too.
+        for C in (Nothing, V)
+            @test last(only(code_typed(apply!!, (C, PickConvert, mixed(40)...)))) === Float64
         end
     end
 
@@ -515,7 +556,7 @@ end
         bc = typeof(Base.broadcasted(+, zeros(2), zeros(2)))
         sub = typeof(view(zeros(3), [1, 2]))
         for C in (V, M, Float64, bc, sub, Any), F in (Step, typeof(sum), typeof(Base.broadcasted), typeof(view)),
-                args in (arrays.(0:10)..., mixed.(1:12)...)
+                args in (arrays.(0:10)..., mixed.(1:12)..., arrays(40), mixed(40))
             @test which(apply!!, Tuple{C, F, args...}) === generic
             @test which(apply!!, Tuple{Nothing, F, args...}) === nothing_form
         end

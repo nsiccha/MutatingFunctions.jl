@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.8
+
+- A call that no registered form covers, and a call with a `nothing` cache, is
+  dispatched statically for more than 32 arguments too, with and without
+  keywords. From 33 arguments on, Julia left the forwarding methods' splat of
+  the arguments as a run-time dispatch. Results and the single generic method
+  are unchanged.
+
 ## 0.1.7
 
 - Dense addition and subtraction reuse the destination only when Julia infers
