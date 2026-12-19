@@ -18,8 +18,11 @@ storage for the result.
   when the shape or inferred element type does not match the cache.
 
 `apply!!` is to mutation what `InverseFunctions.inverse` is to inversion: a small
-registry mapping an allocating function to its cache-filling form. Register a new
-function by adding an `apply!!(cache::AbstractVector, ::typeof(f), args...)` method.
+registry mapping an allocating function to its cache-filling form. Register a
+function you own, or one called with argument types you own, by adding an
+`apply!!(cache, ::typeof(f), args...)` method. A form for other packages'
+functions and types belongs in this package: defined elsewhere, it would change
+the call for everyone in the session.
 Functions without a registered form copy their result into a vector `cache` of
 the same length (`f` still allocates its result). At any other length the copy
 is a new vector and `cache` stays as it was. Scalar results pass straight

@@ -116,6 +116,10 @@ Julia 1.10 those stdlibs are always loaded anyway.)
 
 ## Opt in
 
+Add a method for a function you own, or for argument types you own. A form for
+other packages' functions and types belongs in this package: defined elsewhere,
+it would change the call for everyone in the session.
+
 ```julia
 function MutatingFunctions.apply!!(cache::Vector{T}, ::typeof(myfun), args::Vararg{Any,N}) where {T,N}
     length(cache) == n || return myfun(args...)   # n: the length of the result
