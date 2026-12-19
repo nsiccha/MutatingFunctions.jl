@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.10
+
+- `apply!!` and `apply_fixed!!` reuse a matching dense cache for three more
+  calls: unary `-` of an `Array`, a square `Matrix` plus a `UniformScaling`, and
+  `permutedims` of a `Matrix` or of a contiguous `Vector` view reshaped to one.
+  A cache of another size or element type, or one that shares memory with the
+  matrix, stays unchanged and the ordinary result is returned.
+- `copy` of a contiguous `Vector` view copies element by element, because
+  Enzyme's reverse pass allocates on every call for `copyto!` from a view.
+- ReactiveKernels up to 0.2.144 defines these four methods itself. Both packages
+  load together, and its methods win for the argument types it names.
+
 ## 0.1.9
 
 - `apply_fixed!!(cache, f, args...)` is `apply!!` for a buffer whose length must

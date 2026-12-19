@@ -1,6 +1,6 @@
 module MutatingFunctions
 
-import LinearAlgebra: AbstractVecOrMat, Adjoint, LU, Transpose, mul!, ldiv!, rdiv!, lu
+import LinearAlgebra: AbstractVecOrMat, Adjoint, LU, Transpose, UniformScaling, mul!, ldiv!, rdiv!, lu
 import Random: rand, randn, rand!, randn!
 import Statistics
 
@@ -190,6 +190,60 @@ end
     cache
 end
 
+# ReactiveKernels up to 0.2.144 defines the next three forms itself, for exactly
+# these argument types. Precompilation rejects a second method with the same
+# signature, so each form here also accepts this private type in place of its
+# function. That makes the signature wider, and the older package's method wins
+# when both are loaded. Drop it once no supported ReactiveKernels has them.
+struct _Coexist end
+
+@inline function apply!!(cache::Array{T,N}, ::Union{typeof(-),_Coexist},
+                        a::Array{T,N}) where {T,N}
+    _arithmetic_destination_matches(cache, -, (a,)) || return -a
+    Base.broadcast!(-, cache, a)
+    cache
+end
+
+# `A + λ * I`, as LinearAlgebra computes it: a copy of `A` with `λ` added along
+# the diagonal. Another shape is left to Base, for its error.
+@inline function apply!!(cache::Matrix{T}, ::Union{typeof(+),_Coexist}, A::Matrix{T},
+                        J::UniformScaling) where {T}
+    Base.promote_op(+, T, typeof(J)) === T && size(A, 1) == size(A, 2) &&
+        size(cache) == size(A) && !Base.mightalias(cache, A) || return A + J
+    _copy_elements!(cache, A)
+    for i in axes(A, 1)
+        @inbounds cache[i, i] += J
+    end
+    cache
+end
+
+# A contiguous view of a `Vector`, and a matrix stored as one. `permutedims` of
+# a vector has no form: Base returns the vector itself, reshaped to one row, and
+# a cache kept from that result would be the caller's own memory.
+const _VectorView = Base.FastContiguousSubArray{<:Any,1,<:Vector}
+const _DenseMatrix = Union{Matrix,Base.ReshapedArray{<:Any,2,<:_VectorView}}
+
+@inline function apply!!(cache::Matrix{T}, ::Union{typeof(permutedims),_Coexist},
+                        A::_DenseMatrix) where {T}
+    eltype(A) === T && size(cache) == reverse(size(A)) &&
+        !Base.mightalias(cache, A) || return permutedims(A)
+    for j in axes(A, 2), i in axes(A, 1)
+        @inbounds cache[j, i] = A[i, j]
+    end
+    cache
+end
+
+# Copy between arrays of equal length that share no memory, one element at a
+# time. `copyto!` from a view iterates over paired index ranges, which Enzyme's
+# reverse pass stores on every call.
+@inline function _copy_elements!(dest::Array, source)
+    for i in 1:length(source)
+        @inbounds dest[i] = source[i]
+    end
+    dest
+end
+@inline _copy_elements!(dest, source) = copyto!(dest, source)
+
 apply!!(cache::_VectorCache, ::typeof(zeros), n::Integer) =
     (dest = _resize!(cache, n); fill!(dest, zero(eltype(dest))))
 apply!!(cache::_VectorCache, ::typeof(ones), n::Integer) =
@@ -240,6 +294,11 @@ _collect!(cache, itr, ::Union{Base.HasLength,Base.HasShape{1}}) =
 _collect!(cache, itr, _) = _store_resized!(cache, collect(itr))
 apply!!(cache::_VectorCache, ::typeof(copy), A::AbstractVector) =
     _copyto_resized!(cache, A)
+@inline function apply!!(cache::_VectorCache, ::typeof(copy), A::_VectorView)
+    dest = _destination(cache, length(A))
+    Base.mightalias(dest, A) && return _store_resized!(dest, copy(A))
+    _copy_elements!(_resize!(dest, length(A)), A)
+end
 
 # Prepare the broadcast once: `broadcastable` can consume an iterator or run
 # user code. Check its natural axes before materialize! can expand singleton
