@@ -9,9 +9,11 @@
   past the shadow's end.
 - A function without a registered form no longer resizes the cache. Its result
   is copied into a vector cache of the same length, and into a new vector
-  otherwise. Growing the cache saved no allocation, since the function had
-  already allocated its result. Code that ignored the returned value and relied
-  on such a cache growing must use the returned value.
+  otherwise. Dense `+` and `-` with mixed element types take this path too. A
+  result that does not fit now costs a second allocation, so calls that
+  alternate between lengths allocate about twice as much as before. Code that
+  ignored the returned value and relied on such a cache growing must use the
+  returned value.
 
 ## 0.1.7
 

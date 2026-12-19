@@ -156,10 +156,11 @@ _copyto_resized!(cache, source) = copyto!(_resize!(cache, length(source)), sourc
 _store_resized!(cache::_VectorCache, r::AbstractVector) = _copyto_resized!(cache, r)
 _store_resized!(_, r) = r   # scalar / shape-mismatched result → passthrough
 
-# The copy fallback never resizes: `f` has already allocated its result, so
-# growing the cache saves nothing, and `apply_fixed!!` reaches this method
-# through the same call as `apply!!`. The result is copied even when it does not
-# fit, since it can be one of the caller's arguments.
+# The copy fallback never resizes. `apply_fixed!!` reaches it through the same
+# call as `apply!!`, because nothing tells a function without a form from one
+# that another package registered. The price is one more allocation whenever a
+# result does not fit. It is copied even then, since it can be one of the
+# caller's arguments.
 _store!(cache::AbstractVector, r::AbstractVector) = _copyto_resized!(_Fixed(cache), r)
 _store!(_, r) = r
 

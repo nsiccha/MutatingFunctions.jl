@@ -27,13 +27,13 @@ resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
 | ---------------- | ------------------------------- | ---------------------------------------------- |
 | `zeros` / `ones` | `fill!` cache with `zero`/`one` | eltype taken from `cache`                      |
 | `fill`           | `fill!` cache                   |                                                |
-| `map`            | `map!` for vectors              | sizes to the shortest vector. Other inputs use `map` and the copy fallback |
+| `map`            | `map!` for vectors              | sizes to the shortest vector. Other inputs use `map` and copy its result into the cache |
 | `sort`           | copy + `sort!`                  | no 2-buffer form; copies into `cache` first    |
 | `reverse`        | copy + `reverse!`               | no 2-buffer form; copies into `cache` first    |
 | `cumsum`         | `cumsum!`                       |                                                |
 | `cumprod`        | `cumprod!`                      |                                                |
 | `accumulate`     | `accumulate!`                   |                                                |
-| `collect`        | `copyto!` for sized iterators   | unknown-length iterators use `collect` and the copy fallback |
+| `collect`        | `copyto!` for sized iterators   | unknown-length iterators use `collect` and copy its result into the cache |
 | `copy`           | `copyto!` for vectors           | pass `vec(A)` for a flat copy of a matrix       |
 | `broadcast`      | prepare once + `materialize!`   | resizes vector caches. Other caches must match the result axes for reuse |
 | `+` / `-`        | `broadcast!`                    | binary dense-array `+`/`-` and addition of three or more arrays |
@@ -47,8 +47,8 @@ resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
 
 The result of an unregistered function is copied into a vector `cache` of the same
 length (`f` still allocates its result). At any other length the copy is a new
-vector and the cache stays as it was, because growing it would save nothing.
-Scalar results pass straight through.
+vector and the cache stays as it was, which costs a second allocation. Scalar
+results pass straight through.
 
 ## When a cache can be reused
 
