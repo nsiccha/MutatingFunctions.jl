@@ -223,8 +223,20 @@ end
             @test cache == map(x -> 2x, itr)
         end
         @test apply!!(Int[], map, x -> 2x, (1, 2, 3)) === map(x -> 2x, (1, 2, 3))
-        @test apply!!(Int[], map, () -> 7) === map(() -> 7)
-        @test apply!!(Int[], map, () -> [1, 2]) == map(() -> [1, 2])
+        # Julia 1.11 removed Base's `map(f)`. `apply!!` forwards to Base, so it
+        # returns Base's value where the method exists and Base's error elsewhere.
+        thrown(call) = try call(); nothing catch err; err end
+        for f in (() -> 7, () -> [1, 2])
+            if hasmethod(map, Tuple{typeof(f)})
+                @test apply!!(Int[], map, f) == map(f)
+                @test typeof(apply!!(Int[], map, f)) === typeof(map(f))
+            else
+                for err in (thrown(() -> map(f)), thrown(() -> apply!!(Int[], map, f)))
+                    @test err isa MethodError
+                    @test err.f === map && err.args === (f,)
+                end
+            end
+        end
         A = reshape(1:4, 2, 2)
         @test apply!!(Int[], map, +, A, 1:4) == map(+, A, 1:4)
 
