@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.9
+
+- `apply_fixed!!(cache, f, args...)` is `apply!!` for a buffer whose length must
+  not change. It writes into `cache` when the result fits and otherwise returns
+  new storage, for every registered form. A buffer that an Enzyme gradient grew
+  through `apply!!` kept a shadow of the old length, and the next gradient wrote
+  past the shadow's end.
+- A function without a registered form no longer resizes the cache. Its result
+  is copied into a vector cache of the same length, and into a new vector
+  otherwise. Growing the cache saved no allocation, since the function had
+  already allocated its result. Code that ignored the returned value and relied
+  on such a cache growing must use the returned value.
+
 ## 0.1.7
 
 - Dense addition and subtraction reuse the destination only when Julia infers
