@@ -101,31 +101,34 @@ const _VectorCache = Union{AbstractVector,_Fixed}
 # forwarded call is then dispatched at run time on every evaluation. A
 # `@generated` method is compiled for exactly the signature it is called with,
 # so the single method below specializes on every argument at every arity.
+# Its body names each argument instead of splatting `args`: Julia only expands a
+# splat of up to 32 values (`max_tuple_splat`), and leaves a longer one as a
+# `Core._apply_iterate` call that is dispatched at run time.
 # Keyword calls reach `Core.kwcall(kwargs, apply!!, …)`, which an ordinary
 # `; kwargs...` method defines alongside a positional method of the same
 # signature, so the keyword half is the matching generated `Core.kwcall` method.
+_each_arg(N) = [:(getfield(args, $i)) for i in 1:N]
 @generated apply!!(::Nothing, f::F, args::Vararg{Any,N}) where {F,N} =
-    :(f(args...))
+    :(f($(_each_arg(N)...)))
 @generated Core.kwcall(kwargs::NamedTuple, ::typeof(apply!!), ::Nothing,
                        f::F, args::Vararg{Any,N}) where {F,N} =
-    :(f(args...; kwargs...))
+    :(f($(_each_arg(N)...); kwargs...))
 @generated apply!!(cache, f::F, args::Vararg{Any,N}) where {F,N} =
-    cache <: _Fixed ? :(apply!!(cache.cache, f, args...)) : :(_store!(cache, f(args...)))
+    cache <: _Fixed ? :(apply!!(cache.cache, f, $(_each_arg(N)...))) :
+                      :(_store!(cache, f($(_each_arg(N)...))))
 @generated Core.kwcall(kwargs::NamedTuple, ::typeof(apply!!), cache,
                        f::F, args::Vararg{Any,N}) where {F,N} =
-    cache <: _Fixed ? :(apply!!(cache.cache, f, args...; kwargs...)) :
-                      :(_store!(cache, f(args...; kwargs...)))
+    cache <: _Fixed ? :(apply!!(cache.cache, f, $(_each_arg(N)...); kwargs...)) :
+                      :(_store!(cache, f($(_each_arg(N)...); kwargs...)))
 
-# Generated for the same reason, and with the arguments named one by one: Julia
-# leaves a splat of more than 32 values as a run-time dispatch.
-_fixed_call(cache, N, kwargs...) = Expr(:call, :apply!!, kwargs...,
-    cache <: AbstractVector ? :(_Fixed(cache)) : :cache, :f,
-    (:(getfield(args, $i)) for i in 1:N)...)
+# `apply_fixed!!` forwards to the same methods, and is generated for the same
+# reasons.
+_mark_fixed(cache) = cache <: AbstractVector ? :(_Fixed(cache)) : :cache
 @generated apply_fixed!!(cache, f::F, args::Vararg{Any,N}) where {F,N} =
-    _fixed_call(cache, N)
+    :(apply!!($(_mark_fixed(cache)), f, $(_each_arg(N)...)))
 @generated Core.kwcall(kwargs::NamedTuple, ::typeof(apply_fixed!!), cache,
                        f::F, args::Vararg{Any,N}) where {F,N} =
-    _fixed_call(cache, N, Expr(:parameters, :(kwargs...)))
+    :(apply!!($(_mark_fixed(cache)), f, $(_each_arg(N)...); kwargs...))
 
 # Grow `cache` to length `n` ONLY when it is not already that length. A growable
 # `Vector` still grows to fit (and `resize!(v, length(v))` was already a no-op, so
