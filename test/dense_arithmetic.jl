@@ -1,35 +1,15 @@
 @testitem "Dense arithmetic destination reuse and Base parity" begin
     using MutatingFunctions, Test, Dates
+    include("arithmetic_cases.jl")
 
     @testset "rank, arity, empties and ownership" begin
-        for dims in ((), (3,), (2, 3), (2, 1, 3), (0,), (2, 0), (0, 2, 3)),
-                T in (Int, Float64, ComplexF64),
-                (op, n) in ((+, 2), (-, 2), (+, 3), (+, 4), (+, 9))
-            args = ntuple(i -> fill(T(i), dims), n)
-            before = map(copy, args)
-            expected = op(args...)
-            cache = fill(T(-1), dims)
-            @test apply!!(cache, op, args...) === cache
-            @test isequal(cache, expected)
-            @test all(isequal.(args, before))
-            @test isequal(apply!!(nothing, op, args...), expected)
-
-            # Zero-dimensional Arrays have only one shape. For other ranks,
-            # a wrong-size destination must retain both its shape and contents.
-            if !isempty(dims)
-                wrong = fill(T(-1), (dims[1] + 1, dims[2:end]...))
-                untouched = copy(wrong)
-                result = apply!!(wrong, op, args...)
-                @test result !== wrong
-                @test isequal(result, expected)
-                @test isequal(wrong, untouched)
-                @test all(isequal.(args, before))
-            end
+        for dims in arithmetic_shapes, T in (Int, Float64, ComplexF64), (op, n) in arithmetic_calls
+            check_arithmetic_reuse(T, dims, op, n)
         end
     end
 
     @testset "ordinary arithmetic shape errors, without broadcasting expansion" begin
-        for (op, n) in ((+, 2), (-, 2), (+, 3), (+, 4), (+, 9))
+        for (op, n) in arithmetic_calls
             # These operands broadcast, but ordinary array arithmetic rejects
             # their different shapes. The destination must remain untouched.
             args = ntuple(i -> ones(2, i == n ? 3 : 1), n)
@@ -85,7 +65,7 @@
 
     @testset "promotion and conversion stay on the existing fallback" begin
         generic = which(apply!!, Tuple{Any,Any,Vararg{Any}})
-        for (op, n) in ((+, 2), (-, 2), (+, 3), (+, 4), (+, 9))
+        for (op, n) in arithmetic_calls
             args = ntuple(i -> i == 1 ? [1, 2] : [0.5, 1.5], n)
             before = map(copy, args)
             cache = [-1.0, -1.0]
