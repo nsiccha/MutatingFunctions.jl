@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.9
+
+- `apply_fixed!!(cache, f, args...)` is `apply!!` for a buffer whose length must
+  not change. It writes into `cache` when the result fits and otherwise returns
+  new storage, for every registered form. A buffer that an Enzyme gradient grew
+  through `apply!!` kept a shadow of the old length, and the next gradient wrote
+  past the shadow's end.
+- A function without a registered form no longer resizes the cache. Its result
+  is copied into a vector cache of the same length, and into a new vector
+  otherwise. Dense `+` and `-` with mixed element types take this path too. A
+  result that does not fit now costs a second allocation, so calls that
+  alternate between lengths allocate about twice as much as before. Code that
+  ignored the returned value and relied on such a cache growing must use the
+  returned value.
+
 ## 0.1.8
 
 - A call that no registered form covers, and a call with a `nothing` cache, is

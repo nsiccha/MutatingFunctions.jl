@@ -18,19 +18,22 @@ c = Float64[]
 apply!!(c, zeros, 3)         # resize!(c, 3); fill!(c, 0); c  (reuses c)
 ```
 
+`apply_fixed!!(cache, f, args...; kwargs...)` does the same without ever
+resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
+
 ## Registered functions
 
 | function         | mutating form                   | notes                                          |
 | ---------------- | ------------------------------- | ---------------------------------------------- |
 | `zeros` / `ones` | `fill!` cache with `zero`/`one` | eltype taken from `cache`                      |
 | `fill`           | `fill!` cache                   |                                                |
-| `map`            | `map!` for vectors              | sizes to the shortest vector. Other inputs use `map` and the copy fallback |
+| `map`            | `map!` for vectors              | sizes to the shortest vector. Other inputs use `map` and copy its result into the cache |
 | `sort`           | copy + `sort!`                  | no 2-buffer form; copies into `cache` first    |
 | `reverse`        | copy + `reverse!`               | no 2-buffer form; copies into `cache` first    |
 | `cumsum`         | `cumsum!`                       |                                                |
 | `cumprod`        | `cumprod!`                      |                                                |
 | `accumulate`     | `accumulate!`                   |                                                |
-| `collect`        | `copyto!` for sized iterators   | unknown-length iterators use `collect` and the copy fallback |
+| `collect`        | `copyto!` for sized iterators   | unknown-length iterators use `collect` and copy its result into the cache |
 | `copy`           | `copyto!` for vectors           | pass `vec(A)` for a flat copy of a matrix       |
 | `broadcast`      | prepare once + `materialize!`   | resizes vector caches. Other caches must match the result axes for reuse |
 | `+` / `-`        | `broadcast!`                    | binary dense-array `+`/`-` and addition of three or more arrays |
@@ -42,9 +45,10 @@ apply!!(c, zeros, 3)         # resize!(c, 3); fill!(c, 0); c  (reuses c)
 | `randn`          | `randn!`                        | Random                                         |
 | `quantile`       | `quantile!` on a private copy   | Statistics; preserves `v`, allocating sorting workspace while reusing the output cache |
 
-Unregistered functions fall back to a best-effort copy into `cache` (the
-persistent buffer is reused; `f` still allocates its result); scalar results pass
-straight through.
+The result of an unregistered function is copied into a vector `cache` of the same
+length (`f` still allocates its result). At any other length the copy is a new
+vector and the cache stays as it was, which costs a second allocation. Scalar
+results pass straight through.
 
 ## When a cache can be reused
 
@@ -53,8 +57,8 @@ type, reuse requires matching axes and a matching concrete inferred result
 element type. Otherwise the ordinary result is returned and the cache stays
 unchanged. For example, adding two Boolean vectors returns an integer vector
 even with a Boolean cache. Mixed element types, mixed ranks and structured
-arrays retain the generic copy fallback, which can resize a vector and
-convert elements.
+arrays retain the generic copy fallback, which converts elements to the cache's
+element type.
 
 Broadcast uses the axes determined by the inputs. A cache from a previous
 `2 × 3` result stays untouched when the next result has size `2 × 1`. Use
@@ -65,6 +69,27 @@ Vector `map`, `broadcast` and the registered gathers protect unread array
 elements when storage overlaps. This can require a temporary result. For
 example, `apply!!(c, getindex, c, [3, 1])` on `c = [10, 20, 30]` reads both
 original values before shrinking `c` to `[30, 10]`.
+
+## When a buffer must keep its length
+
+The registered vector forms resize a vector cache of another length, so one
+buffer serves results of different lengths without allocating. That is wrong for
+a buffer that something else also describes by its length. The typical case is a
+buffer differentiated with Enzyme, whose shadow is made once and reused: if a
+differentiated call grows the buffer, the shadow keeps its old length, and the
+next call writes past the shadow's end and corrupts memory.
+
+```julia
+c = zeros(3)
+apply_fixed!!(c, fill, 1.0, 3) === c   # true: it fits
+apply_fixed!!(c, fill, 1.0, 5)         # a new vector; c still has length 3
+```
+
+`apply_fixed!!` writes into the cache only when the result fits, and otherwise
+returns it in new storage. This covers every registered form, unregistered
+functions, and `*`, `\` and `/`, which throw for a cache of the wrong size under
+`apply!!`. A form registered by another package is called with the cache itself
+and has to follow the rule too.
 
 ## Dispatch
 
@@ -90,9 +115,14 @@ Julia 1.10 those stdlibs are always loaded anyway.)
 ## Opt in
 
 ```julia
-MutatingFunctions.apply!!(cache::AbstractVector, ::typeof(myfun), args::Vararg{Any,N}) where {N} =
-    (resize!(cache, n); myfun!(cache, args...); cache)
+function MutatingFunctions.apply!!(cache::Vector{T}, ::typeof(myfun), args::Vararg{Any,N}) where {T,N}
+    length(cache) == n || return myfun(args...)   # n: the length of the result
+    myfun!(cache, args...)
+    cache
+end
 ```
+
+This form never resizes the cache, so `apply_fixed!!` can use it as well.
 
 Give the arguments a form passes on type parameters, as this package's own forms
 do: `f::F` for a function, `args::Vararg{Any,N}` for a variable number, `a::A`

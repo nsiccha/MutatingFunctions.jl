@@ -21,7 +21,7 @@
 
     @testset "generic fallback" begin
         myalloc(n) = collect(1:n) .+ 0.0        # unregistered, returns a Vector
-        c = Float64[]
+        c = zeros(3)
         @test apply!!(c, myalloc, 3) === c && c == [1.0, 2.0, 3.0]
         @test apply!!(c, sum, 1:5) == 15         # scalar result → passthrough
     end
@@ -145,8 +145,6 @@
               c == A[mask]
         # a wrong-length mask is a DimensionMismatch, not a silent bad gather
         @test_throws DimensionMismatch apply!!(c, getindex, A, falses(length(A) - 1))
-    end
-
     end
 end
 
@@ -527,19 +525,24 @@ end
         for n in (1, 32, 33, 40, 100), C in (Nothing, V, M), optimize in (false, true)
             @test splats(apply!!, C, Wide, arrays(n)...; optimize) == 0
             @test splats(Core.kwcall, kws, typeof(apply!!), C, Wide, arrays(n)...; optimize) == 0
+            @test splats(apply_fixed!!, C, Wide, arrays(n)...; optimize) == 0
+            @test splats(Core.kwcall, kws, typeof(apply_fixed!!), C, Wide, arrays(n)...; optimize) == 0
         end
         for n in (1, 32, 33, 40, 100)
             args = ntuple(i -> [Float64(i)], n)
-            c = zeros(3)
+            c = zeros(1)
             @test apply!!(nothing, wide, args...) == [2.0n]
             @test apply!!(c, wide, args...) === c && c == [2.0n]
             @test apply!!(nothing, wide, args...; s=3) == [3.0n]
             @test apply!!(c, wide, args...; s=3) === c && c == [3.0n]
+            @test apply_fixed!!(c, wide, args...) === c && c == [2.0n]
+            @test apply_fixed!!(c, wide, args...; s=3) === c && c == [3.0n]
             @test all(i -> args[i] == [Float64(i)], 1:n)
         end
         # Function- and type-valued arguments keep their exact types too.
         for C in (Nothing, V)
             @test last(only(code_typed(apply!!, (C, PickConvert, mixed(40)...)))) === Float64
+            @test last(only(code_typed(apply_fixed!!, (C, PickConvert, mixed(40)...)))) === Float64
         end
     end
 
@@ -613,7 +616,8 @@ end
         @test apply!!(nothing, (x; s=1) -> s * x, 2) == 2
         c = Float64[]
         @test apply!!(c, broadcast, +, 1.0, [1.0, 2.0]) === c && c == [2.0, 3.0]
-        @test apply!!(c, (xs...) -> collect(Float64, xs), 1:9...) === c && c == 1.0:9.0
+        @test apply!!(c, (xs...) -> collect(Float64, xs), 8, 9) === c && c == [8.0, 9.0]
+        @test apply!!(c, (xs...) -> collect(Float64, xs), 1:9...) == 1.0:9.0 && c == [8.0, 9.0]
         @test apply!!(c, (x; s=1) -> s .* x, [1.0, 2.0]; s=3) === c && c == [3.0, 6.0]
         @test apply!!(c, sort, [3.0, 1.0, 2.0]; rev=true) === c && c == [3.0, 2.0, 1.0]
         @test apply!!(c, sum, [1.0, 2.0]) === 3.0                  # scalar passthrough
@@ -629,6 +633,15 @@ end
         end
         @test specialized(apply!!, V, typeof(accumulate), typeof(+), V)
         @test specialized(apply!!, V, typeof(accumulate), typeof(+), V; kw=true)
+    end
+
+    @testset "apply_fixed!! specializes at any number of arguments" begin
+        for C in (Nothing, V, M), F in (Step, typeof(sum)), args in (arrays.(0:10)..., mixed.(1:12)..., mixed(40))
+            @test specialized(apply_fixed!!, C, F, args...)
+            @test specialized(apply_fixed!!, C, F, args...; kw=true)
+        end
+        many = ntuple(Float64, 40)
+        @test (@inferred apply_fixed!!(zeros(1), (xs...) -> [sum(xs)], many...)) == [820.0]
     end
 
     @test isempty(Test.detect_ambiguities(MutatingFunctions))

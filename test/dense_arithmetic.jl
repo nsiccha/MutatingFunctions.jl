@@ -88,10 +88,14 @@
         for (op, n) in ((+, 2), (-, 2), (+, 3), (+, 4), (+, 9))
             args = ntuple(i -> i == 1 ? [1, 2] : [0.5, 1.5], n)
             before = map(copy, args)
-            cache = Float64[]
+            cache = [-1.0, -1.0]
             @test which(apply!!, Tuple{typeof(cache),typeof(op),map(typeof, args)...}) === generic
             @test apply!!(cache, op, args...) === cache
             @test cache == op(args...)
+            # The copy fallback does not grow a cache that does not fit.
+            empty_cache = Float64[]
+            result = apply!!(empty_cache, op, args...)
+            @test result isa Vector{Float64} && result == op(args...) && isempty(empty_cache)
             @test all(isequal.(args, before))
         end
         @test_throws InexactError apply!!(Int[], +, [1, 2], [0.5, 1.5])
