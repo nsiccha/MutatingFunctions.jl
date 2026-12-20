@@ -54,8 +54,8 @@
             m.module === MutatingFunctions || continue
             ps = Base.unwrap_unionall(m.sig).parameters
             ps[3] isa TypeVar && continue                      # a forwarding method
-            # Dense arithmetic never resizes; products and solves are below.
-            ps[3] in (typeof(*), typeof(\), typeof(/), Union{typeof(+),typeof(-)}, typeof(+)) && continue
+            # Dense arithmetic and `permutedims` never resize; products and solves are below.
+            any(f -> f <: ps[3], (typeof(*), typeof(\), typeof(/), typeof(+), typeof(-), typeof(permutedims))) && continue
             @test MutatingFunctions._Fixed{Vector{Float64}} <: ps[2]
             push!(registered, ps[3])
         end

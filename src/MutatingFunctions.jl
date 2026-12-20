@@ -1,6 +1,6 @@
 module MutatingFunctions
 
-import LinearAlgebra: AbstractVecOrMat, Adjoint, LU, Transpose, mul!, ldiv!, rdiv!, lu
+import LinearAlgebra: AbstractVecOrMat, Adjoint, LU, Transpose, UniformScaling, mul!, ldiv!, rdiv!, lu
 import Random: rand, randn, rand!, randn!
 import Statistics
 
@@ -18,8 +18,11 @@ storage for the result.
   when the shape or inferred element type does not match the cache.
 
 `apply!!` is to mutation what `InverseFunctions.inverse` is to inversion: a small
-registry mapping an allocating function to its cache-filling form. Register a new
-function by adding an `apply!!(cache::AbstractVector, ::typeof(f), args...)` method.
+registry mapping an allocating function to its cache-filling form. Register a
+function you own, or one called with argument types you own, by adding an
+`apply!!(cache, ::typeof(f), args...)` method. A form for other packages'
+functions and types belongs in this package: defined elsewhere, it would change
+the call for everyone in the session.
 Functions without a registered form copy their result into a vector `cache` of
 the same length (`f` still allocates its result). At any other length the copy
 is a new vector and `cache` stays as it was. Scalar results pass straight
@@ -193,6 +196,63 @@ end
     cache
 end
 
+# ReactiveKernels 0.2.148 defines the next three forms itself, for exactly
+# these argument types. Precompilation rejects a second method with the same
+# signature, so each form here also accepts a private type in place of its
+# function. That makes the signature wider, and the older package's method wins
+# when both are loaded. Each form has a type of its own: with a shared one,
+# unary `-` and `permutedims` of a matrix would be ambiguous. Drop it once no
+# supported ReactiveKernels has them.
+struct _Coexist{F} end
+const _OrCoexist{F} = Union{F,_Coexist{F}}
+
+@inline function apply!!(cache::Array{T,N}, ::_OrCoexist{typeof(-)},
+                        a::Array{T,N}) where {T,N}
+    _arithmetic_destination_matches(cache, -, (a,)) || return -a
+    Base.broadcast!(-, cache, a)
+    cache
+end
+
+# `A + λ * I`, as LinearAlgebra computes it: a copy of `A` with `λ` added along
+# the diagonal. Another shape is left to Base, for its error.
+@inline function apply!!(cache::Matrix{T}, ::_OrCoexist{typeof(+)}, A::Matrix{T},
+                        J::UniformScaling) where {T}
+    Base.promote_op(+, T, typeof(J)) === T && size(A, 1) == size(A, 2) &&
+        size(cache) == size(A) && !Base.mightalias(cache, A) || return A + J
+    _copy_elements!(cache, A)
+    for i in axes(A, 1)
+        @inbounds cache[i, i] += J
+    end
+    cache
+end
+
+# A contiguous view of a `Vector`, and a matrix stored as one. `permutedims` of
+# a vector has no form: Base returns the vector itself, reshaped to one row, and
+# a cache kept from that result would be the caller's own memory.
+const _VectorView = Base.FastContiguousSubArray{<:Any,1,<:Vector}
+const _DenseMatrix = Union{Matrix,Base.ReshapedArray{<:Any,2,<:_VectorView}}
+
+@inline function apply!!(cache::Matrix{T}, ::_OrCoexist{typeof(permutedims)},
+                        A::_DenseMatrix) where {T}
+    eltype(A) === T && size(cache) == reverse(size(A)) &&
+        !Base.mightalias(cache, A) || return permutedims(A)
+    for j in axes(A, 2), i in axes(A, 1)
+        @inbounds cache[j, i] = A[i, j]
+    end
+    cache
+end
+
+# Copy between arrays of equal length that share no memory, one element at a
+# time. With `copyto!` from a view, Enzyme's reverse pass allocates on every call
+# on Julia 1.12 and 1.13: 240 and 160 bytes per copy in a ReactiveKernels gradient.
+@inline function _copy_elements!(dest::Array, source)
+    for i in 1:length(source)
+        @inbounds dest[i] = source[i]
+    end
+    dest
+end
+@inline _copy_elements!(dest, source) = copyto!(dest, source)
+
 apply!!(cache::_VectorCache, ::typeof(zeros), n::Integer) =
     (dest = _resize!(cache, n); fill!(dest, zero(eltype(dest))))
 apply!!(cache::_VectorCache, ::typeof(ones), n::Integer) =
@@ -243,6 +303,11 @@ _collect!(cache, itr, ::Union{Base.HasLength,Base.HasShape{1}}) =
 _collect!(cache, itr, _) = _store_resized!(cache, collect(itr))
 apply!!(cache::_VectorCache, ::typeof(copy), A::AbstractVector) =
     _copyto_resized!(cache, A)
+@inline function apply!!(cache::_VectorCache, ::typeof(copy), A::_VectorView)
+    dest = _destination(cache, length(A))
+    Base.mightalias(dest, A) && return _store_resized!(dest, copy(A))
+    _copy_elements!(_resize!(dest, length(A)), A)
+end
 
 # Prepare the broadcast once: `broadcastable` can consume an iterator or run
 # user code. Check its natural axes before materialize! can expand singleton

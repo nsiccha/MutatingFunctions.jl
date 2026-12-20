@@ -34,9 +34,11 @@ resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
 | `cumprod`        | `cumprod!`                      |                                                |
 | `accumulate`     | `accumulate!`                   |                                                |
 | `collect`        | `copyto!` for sized iterators   | unknown-length iterators use `collect` and copy its result into the cache |
-| `copy`           | `copyto!` for vectors           | pass `vec(A)` for a flat copy of a matrix       |
+| `copy`           | `copyto!` for vectors           | pass `vec(A)` for a flat copy of a matrix. A contiguous `Vector` view is copied element by element |
 | `broadcast`      | prepare once + `materialize!`   | resizes vector caches. Other caches must match the result axes for reuse |
-| `+` / `-`        | `broadcast!`                    | binary dense-array `+`/`-` and addition of three or more arrays |
+| `+` / `-`        | `broadcast!`                    | binary dense-array `+`/`-`, addition of three or more arrays, and unary `-` |
+| `+` with `λ * I` | copy + add to the diagonal      | LinearAlgebra; a square `Matrix` plus a `UniformScaling` |
+| `permutedims`    | elementwise copy                | a `Matrix`, or a contiguous `Vector` view reshaped to one |
 | `getindex`       | elementwise gather              | `A[idx]` and `A[i, idx]`; integer or `Bool` mask; scalar reads, so a `SubArray`/`ReshapedArray` source is Enzyme-safe |
 | `*`              | `mul!`                          | LinearAlgebra; `cache` pre-sized               |
 | `\`              | `ldiv!` against `lu(A)` for square matrices | LinearAlgebra; other operands use `A \ B`; array result requires pre-sized `cache` |
@@ -113,6 +115,10 @@ self-deadlocks on sibling extensions whose triggers are sysimage stdlibs, and on
 Julia 1.10 those stdlibs are always loaded anyway.)
 
 ## Opt in
+
+Add a method for a function you own, or for argument types you own. A form for
+other packages' functions and types belongs in this package: defined elsewhere,
+it would change the call for everyone in the session.
 
 ```julia
 function MutatingFunctions.apply!!(cache::Vector{T}, ::typeof(myfun), args::Vararg{Any,N}) where {T,N}
