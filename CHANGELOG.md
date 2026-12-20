@@ -5,8 +5,9 @@
 - `apply!!` and `apply_fixed!!` reuse a matching dense cache for three more
   calls: unary `-` of an `Array`, a square `Matrix` plus a `UniformScaling`, and
   `permutedims` of a `Matrix` or of a contiguous `Vector` view reshaped to one.
-  A cache of another size or element type, or one that shares memory with the
-  matrix, stays unchanged and the ordinary result is returned.
+  Unary minus can negate its input in place when that array is also the cache.
+  For `A + λ * I` and `permutedims(A)`, a cache that shares memory with `A`
+  stays unchanged and the call returns the ordinary result.
 - `copy` of a contiguous `Vector` view copies element by element. With
   `copyto!` from a view, Enzyme's reverse pass allocates on every call: 240
   bytes per copy on Julia 1.12 and 160 on Julia 1.13 in a ReactiveKernels
