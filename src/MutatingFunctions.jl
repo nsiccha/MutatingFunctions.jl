@@ -342,82 +342,47 @@ end
 @inline _unsafe_overlap(cache, a::Base.RefArray, n) = Base.mightalias(cache, a.x)
 @inline _unsafe_overlap(cache, a::Base.RefValue, n) = isassigned(a) && Base.mightalias(cache, a[])
 
-# `getindex` gather (`A[idx]`, e.g. the `b[group]` gather ubiquitous in
-# hierarchical models). Read the gather ELEMENTWISE from `A` rather than
-# materializing `@view(A[idx])` + `copyto!`: when `A` is itself a `SubArray`
-# (the load-bearing `b = @view θ[lo:hi]; b[group]` PPL case), the composed
-# view-of-a-view folds the constant `idx` arithmetic into the differentiable
-# store, and plain `AutoEnzyme`'s static activity analysis then throws
-# `EnzymeRuntimeActivityError`. The scalar read keeps the constant index
-# arithmetic out of the differentiable store, so it differentiates like a
-# native elementwise copy — and it allocates nothing (the view form built a
-# `SubArray` per call). Integer indices size the cache from `length(idx)`; a
-# boolean mask sizes from `count(idx)` and streams the selected elements (its
-# output length is the number of set bits, NOT `length(idx)`). Both keep the
-# resize-to-fit convenience of the other vector forms.
-@inline _gather_overlaps(cache, A, idx) = Base.mightalias(cache, A) || Base.mightalias(cache, idx)
-function apply!!(cache::_VectorCache, ::typeof(getindex), A, idx::AbstractVector{<:Integer})
-    dest = _destination(cache, length(idx))
-    _gather_overlaps(dest, A, idx) && return _store_resized!(dest, A[idx])
-    _resize!(dest, length(idx))
-    for (i, j) in enumerate(idx)
-        dest[i] = A[j]
-    end
-    dest
-end
-function apply!!(cache::_VectorCache, ::typeof(getindex), A, idx::AbstractVector{Bool})
-    length(idx) == length(A) ||
-        throw(DimensionMismatch("boolean gather mask has length $(length(idx)), expected $(length(A))"))
-    n = count(idx)
-    dest = _destination(cache, n)
-    _gather_overlaps(dest, A, idx) && return _store_resized!(dest, A[idx])
-    _resize!(dest, n)
-    k = 0
-    for (i, on) in enumerate(idx)
-        on && (dest[k += 1] = A[i])
-    end
-    dest
+# Linear and row gathers differ only in the scalar index before the selection.
+# Keep the scalar reads: composing a view of a view with the indices allocates
+# and can mix constant indices into a differentiable store under Enzyme.
+apply!!(cache::_VectorCache, ::typeof(getindex), A, idx::AbstractVector{<:Integer}) =
+    _gather!(cache, A, (), idx)
+apply!!(cache::_VectorCache, ::typeof(getindex), A, mask::AbstractVector{Bool}) =
+    _gather!(cache, A, (), _check_mask(mask, length(A)))
+apply!!(cache::_VectorCache, ::typeof(getindex), A::AbstractMatrix,
+        i::Integer, idx::AbstractVector{<:Integer}) =
+    _gather!(cache, A, (i,), idx)
+apply!!(cache::_VectorCache, ::typeof(getindex), A::AbstractMatrix,
+        i::Integer, mask::AbstractVector{Bool}) =
+    _gather!(cache, A, (i,), _check_mask(mask, size(A, 2)))
+
+function _check_mask(mask, expected)
+    length(mask) == expected ||
+        throw(DimensionMismatch("boolean gather mask has length $(length(mask)), expected $expected"))
+    mask
 end
 
-# Multi-dimensional gather with a leading SCALAR row index into a matrix source
-# (`A[i, idx]`, e.g. the `b[k, group]` per-row gather that dominates a grouped
-# hierarchical model's gradient — three such gathers, `b[1,group]`/`b[2,group]`/
-# `b[3,group]`, are the bulk of its allocation). Without a registered form the
-# generic fallback runs `_store!(cache, getindex(A, i, idx))` — it materializes a
-# fresh vector, then copies it in — so `apply!!` allocates exactly as the plain
-# gather does. Read ELEMENTWISE from `A` instead, exactly as the 1-D form above:
-# the scalar read `A[i, idx[k]]` keeps the constant index arithmetic out of the
-# differentiable store, so a `ReshapedArray` (reshaped-pool-vector) or `SubArray`
-# source differentiates like a native elementwise copy under plain `AutoEnzyme`
-# rather than tripping `EnzymeRuntimeActivityError`, and it allocates nothing.
-# The `{<:Integer}` / `{Bool}` split mirrors the 1-D forms: a boolean mask's
-# output length is the number of set bits, and it selects along `A`'s columns, so
-# it sizes from `count(idx)` and validates against `size(A, 2)`. Both grow via
-# `_resize!`, so an already-sized `@view` destination (the buffer-pool case)
-# fills in place instead of hitting `resize!(::SubArray, ::Int)`.
-function apply!!(cache::_VectorCache, ::typeof(getindex), A::AbstractMatrix,
-                 i::Integer, idx::AbstractVector{<:Integer})
-    checkbounds(A, Base.to_index(i), :)
-    dest = _destination(cache, length(idx))
-    _gather_overlaps(dest, A, idx) && return _store_resized!(dest, A[i, idx])
-    _resize!(dest, length(idx))
+@inline function _gather!(cache, A, rows, idx)
+    # Validate the row even when no columns were selected.
+    isempty(rows) || checkbounds(A, Base.to_index(only(rows)), :)
+    n = idx isa AbstractVector{Bool} ? count(idx) : length(idx)
+    dest = _destination(cache, n)
+    if Base.mightalias(dest, A) || Base.mightalias(dest, idx)
+        return _store_resized!(dest, A[rows..., idx])
+    end
+    _gather_into!(_resize!(dest, n), A, rows, idx)
+end
+
+@inline function _gather_into!(dest, A, rows, idx)
     for (k, j) in enumerate(idx)
-        dest[k] = A[i, j]
+        dest[k] = A[rows..., j]
     end
     dest
 end
-function apply!!(cache::_VectorCache, ::typeof(getindex), A::AbstractMatrix,
-                 i::Integer, idx::AbstractVector{Bool})
-    length(idx) == size(A, 2) ||
-        throw(DimensionMismatch("boolean gather mask has length $(length(idx)), expected $(size(A, 2))"))
-    checkbounds(A, Base.to_index(i), :)
-    n = count(idx)
-    dest = _destination(cache, n)
-    _gather_overlaps(dest, A, idx) && return _store_resized!(dest, A[i, idx])
-    _resize!(dest, n)
+@inline function _gather_into!(dest, A, rows, mask::AbstractVector{Bool})
     k = 0
-    for (j, on) in enumerate(idx)
-        on && (dest[k += 1] = A[i, j])
+    for (j, on) in enumerate(mask)
+        on && (dest[k += 1] = A[rows..., j])
     end
     dest
 end

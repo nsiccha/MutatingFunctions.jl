@@ -3,11 +3,12 @@
 #   julia --project=<compat-env> test/old_reactivekernels_compat.jl
 # ReactiveKernels is deliberately not a dependency of the standalone test suite.
 using MutatingFunctions, Test
+include("arithmetic_cases.jl")
 
 const generic_before_rk = which(apply!!, Tuple{Any,Any,Vararg{Any}})
 const mf_arithmetic_methods = Set(
     which(apply!!, Tuple{Vector{Float64},typeof(op),ntuple(_ -> Vector{Float64}, n)...})
-    for (op, n) in ((+, 2), (-, 2), (+, 3), (+, 4), (+, 9)))
+    for (op, n) in arithmetic_calls)
 
 # The calls ReactiveKernels 0.2.148 has a method of its own for.
 using LinearAlgebra
@@ -47,21 +48,11 @@ end
     ambiguities = Test.detect_ambiguities(MutatingFunctions, ext)
     @test isempty(filter(pair -> any(m -> m in mf_arithmetic_methods, pair), ambiguities))
 
-    for dims in ((), (3,), (2, 3), (2, 1, 3), (0,), (2, 0), (0, 2, 3)),
-            (op, n) in ((+, 2), (-, 2), (+, 3), (+, 4), (+, 9))
-        args = ntuple(i -> fill(Float64(i), dims), n)
-        cache = fill(-1.0, dims)
-        signature = Tuple{typeof(cache),typeof(op),map(typeof, args)...}
+    for dims in arithmetic_shapes, (op, n) in arithmetic_calls
+        A = Array{Float64,length(dims)}
+        signature = Tuple{A,typeof(op),Vararg{A,n}}
         # ReactiveKernels' own method wins in the versions that still have one.
         @test which(apply!!, signature).module in (ext, MutatingFunctions)
-        @test apply!!(cache, op, args...) === cache
-        @test isequal(cache, op(args...))
-        @test all(i -> all(==(Float64(i)), args[i]), 1:n)
-        if !isempty(dims)
-            wrong = fill(-1.0, (dims[1] + 1, dims[2:end]...))
-            before = copy(wrong)
-            @test isequal(apply!!(wrong, op, args...), op(args...))
-            @test wrong == before
-        end
+        check_arithmetic_reuse(Float64, dims, op, n)
     end
 end

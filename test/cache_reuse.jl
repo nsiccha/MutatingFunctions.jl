@@ -168,9 +168,23 @@ end
             @test apply!!(mask, getindex, args...) === mask
             @test mask == [true, false]
         end
-        alloc_gather(c, a, idx) = @allocated apply!!(c, getindex, a, idx)
-        c, a, idx = zeros(3), view(ones(4), 2:4), [3, 1, 2]
-        alloc_gather(c, a, idx)
-        @test alloc_gather(c, a, idx) == 0
+    end
+
+    @testset "linear and row gathers from a view" begin
+        alloc_gather(g::G, c, args::Vararg{Any,N}) where {G,N} = @allocated g(c, getindex, args...)
+        a = view(collect(1.0:12.0), 2:11)
+        m = reshape(a, 2, 5)
+        for g in (apply!!, apply_fixed!!), source in ((a,), (m, 2))
+            n = length(source) == 1 ? length(a) : size(m, 2)
+            mask = isodd.(1:n)
+            for idx in ([3, 1, 3], mask, Vector{Bool}(mask), falses(n))
+                expected = getindex(source..., idx)
+                c = zeros(length(expected))
+                @test g(c, getindex, source..., idx) === c
+                @test c == expected
+                alloc_gather(g, c, source..., idx)
+                @test alloc_gather(g, c, source..., idx) == 0
+            end
+        end
     end
 end

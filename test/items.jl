@@ -26,7 +26,7 @@
         @test apply!!(c, sum, 1:5) == 15         # scalar result → passthrough
     end
 
-    @testset "Statistics extension: quantile" begin
+    @testset "Statistics quantile" begin
         c = Float64[]
         p = [0.25, 0.5, 0.75]
         @test apply!!(c, quantile, collect(1.0:4.0), p) === c
@@ -47,7 +47,7 @@
               c == [11.0, 22.0, 33.0]
     end
 
-    @testset "LinearAlgebra extension" begin
+    @testset "LinearAlgebra" begin
         A = [2.0 0.0; 0.0 3.0]
         b = [1.0, 2.0]
         c = zeros(2)
@@ -62,7 +62,7 @@
         @test apply!!(c3, /, C, D) === c3 && c3 ≈ C / D
     end
 
-    @testset "Random extension" begin
+    @testset "Random" begin
         c = Float64[]
         @test apply!!(c, rand, 5) === c && length(c) == 5 && all(0 .<= c .<= 1)
         @test apply!!(c, randn, 3) === c && length(c) == 3
@@ -456,6 +456,7 @@ end
 
 @testitem "MutatingFunctions forwarding methods specialize" begin
     using MutatingFunctions, Test
+    include("arithmetic_cases.jl")
 
     # The signature Julia compiles a call with these argument types into (the
     # method instance a call that is not inlined runs), next to the call's own
@@ -572,7 +573,7 @@ end
         # Dense arithmetic shares type/rank parameters between every operand;
         # use concrete signatures rather than the independent bounds below.
         arithmetic_forms = Set{Method}()
-        for (op, n) in ((+, 2), (-, 2), (+, 3), (+, 4), (+, 9))
+        for (op, n) in arithmetic_calls
             signature = (V, typeof(op), ntuple(_ -> V, n)...)
             m = which(apply!!, Tuple{signature...})
             @test m !== which(apply!!, Tuple{Any,Any,Vararg{Any}})
