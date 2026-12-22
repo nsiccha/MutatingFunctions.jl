@@ -124,8 +124,8 @@ end
         @test apply!!(c, op, A, B) === c
     end
     # `apply_fixed!!` fills a cache of the right size for scalar multiples too.
-    c = zeros(3, 2)
-    @test apply_fixed!!(c, *, 2.0, R) === c && c == 2.0 * R
+    doubled = zeros(3, 2)
+    @test apply_fixed!!(doubled, *, 2.0, R) === doubled && doubled == 2.0 * R
     # A scalar result comes back as it is, whatever the cache.
     for g in (apply!!, apply_fixed!!), c in ([-7.0], [-7.0;;], fill(-7.0, 3))
         for (op, A, B) in ((*, v', v), (\, v, v), (*, 2.0, 3.0), (/, 3.0, 2.0))
