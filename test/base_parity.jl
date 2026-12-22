@@ -1,0 +1,146 @@
+# Every registered form against the ordinary call, for the inputs a cache left
+# over from another call can meet: other shapes, shared memory, wrong sizes.
+
+@testitem "Vector forms leave inputs that are not vectors to Base" begin
+    using MutatingFunctions, Test
+    using Statistics: quantile
+
+    generic = which(apply!!, Tuple{Any,Any,Vararg{Any}})
+    A = [3.0 1.0; 2.0 4.0]
+    odd = (x for x in 1:3 if x != 2)
+    calls = [(reverse, (A,), (;)), (reverse, (A,), (; dims=1)), (reverse, ((3.0, 1.0),), (;)),
+             (sort, (A,), (; dims=1)), (sort, (A,), (;)),
+             (cumsum, (A,), (; dims=1)), (cumsum, (A,), (;)), (cumsum, ((1.0, 2.0),), (;)), (cumsum, (odd,), (;)),
+             (cumprod, (A,), (; dims=2)), (cumprod, ((1.0, 2.0),), (;)),
+             (accumulate, (+, A), (;)), (accumulate, (+, A), (; dims=1)), (accumulate, (+, (1.0, 2.0)), (;)),
+             (accumulate, (+, odd), (;)),
+             (getindex, ((1.0, 2.0, 3.0), [3, 1]), (;)), (getindex, (Dict([1, 2] => 5.0), [1, 2]), (;))]
+    for (f, args, kws) in calls, g in (apply!!, apply_fixed!!), len in (0, 2, 4)
+        c = fill(-7.0, len)
+        expected = try f(args...; kws...) catch e; typeof(e) end
+        if expected isa DataType
+            @test_throws expected g(c, f, args...; kws...)
+        else
+            got = g(c, f, args...; kws...)
+            @test got == expected && (got isa AbstractArray ? size(got) == size(expected) : typeof(got) === typeof(expected))
+        end
+        @test length(c) == len
+        # ReactiveKernels keeps no buffer for a call that a form cannot fill.
+        @test which(apply!!, Tuple{Vector{Float64},typeof(f),map(typeof, args)...}) === generic
+    end
+    # A matrix still has vector results for these.
+    for g in (apply!!, apply_fixed!!)
+        c = zeros(2)
+        @test g(c, getindex, A, [3, 2]) === c && c == [1.0, 2.0]
+        @test g(c, quantile, A, [0.5, 0.1]) === c && c == quantile(A, [0.5, 0.1])
+    end
+end
+
+@testitem "The cache can share memory with any input" begin
+    using MutatingFunctions, Test, LinearAlgebra
+    using Statistics: quantile
+
+    data() = [30.0, 10.0, 20.0, 40.0]
+    views = [c -> c, c -> view(c, 3:4), c -> view(c, 4:-1:1), c -> view(c, [4, 4, 1, 1, 2, 2])]
+    forms = [(sort, a -> (a,)), (reverse, a -> (a,)), (collect, a -> (a,)), (copy, a -> (a,)),
+             (cumsum, a -> (a,)), (cumprod, a -> (a,)), (accumulate, a -> (max, a)),
+             (quantile, a -> (a, [0.5])), (quantile, a -> (a, [0.1, 0.5, 0.2, 0.9])),
+             (map, a -> (-, a)), (broadcast, a -> (-, a))]
+    for (f, args) in forms, g in (apply!!, apply_fixed!!)
+        for v in views
+            expected = f(args(v(data()))...)
+            c = data()
+            got = g(c, f, args(v(c))...)
+            @test got == expected
+            @test g === apply!! || length(expected) == 4 ? got === c : c == data()
+        end
+        # Neighbouring views of one buffer, the source in front of and behind the cache.
+        for (from, to) in ((1:4, 2:5), (2:5, 1:4))
+            a = [data(); 5.0]
+            expected = f(args(view(a, from))...)
+            length(expected) == 4 || continue
+            dst = view(a, to)
+            @test g(dst, f, args(view(a, from))...) === dst && dst == expected
+        end
+    end
+    for g in (apply!!, apply_fixed!!)
+        p = [0.1, 0.9]
+        @test g(p, quantile, data(), view(p, 2:-1:1)) === p && p == quantile(data(), [0.9, 0.1])
+    end
+
+    S, M = [2.0 1.0; 1.0 3.0], [3.0 1.0; 2.0 4.0]
+    x() = [1.0, 2.0]
+    products = [
+        ("S * x into x", () -> (c = x(); (c, *, S, c))), ("Symmetric * x into x", () -> (c = x(); (c, *, Symmetric(S), c))),
+        ("M * S into M", () -> (c = copy(M); (c, *, c, S))), ("S * M into M", () -> (c = copy(M); (c, *, S, c))),
+        ("M' * M into M", () -> (c = copy(M); (c, *, c', c))), ("2 * x into x", () -> (c = x(); (c, *, 2.0, c))),
+        ("M * 2 into M", () -> (c = copy(M); (c, *, c, 2.0))),
+        ("reversed x * 2 into x", () -> (c = x(); (c, *, view(c, 2:-1:1), 2.0))),
+        ("S \\ x into x", () -> (c = x(); (c, \, S, c))), ("S \\ M into S", () -> (c = copy(S); (c, \, c, M))),
+        ("S \\ M into M", () -> (c = copy(M); (c, \, S, c))), ("M / S into M", () -> (c = copy(M); (c, /, c, S))),
+        ("M / S into S", () -> (c = copy(S); (c, /, M, c))),
+        ("lu!(c) \\ M into c", () -> (c = copy(S); (c, \, lu!(c), M))),
+        ("M / lu!(c) into c", () -> (c = copy(S); (c, /, M, lu!(c))))]
+    @testset "$name" for (name, call) in products, g in (apply!!, apply_fixed!!)
+        _, op, A, B = call()
+        expected = op(A, B)
+        c, op, A, B = call()
+        @test g(c, op, A, B) === c && c ≈ expected
+    end
+
+    bytes(g::G, c, f::F, args::Vararg{Any,N}) where {G,F,N} = @allocated g(c, f, args...)
+    for g in (apply!!, apply_fixed!!)
+        c = [1.0, 0.5]
+        for args in ((*, 2.0, c), (*, c, 0.5), (cumsum, c), (cumprod, c), (accumulate, max, c), (*, S, x()))
+            bytes(g, c, args...)
+            @test bytes(g, c, args...) == 0
+        end
+    end
+end
+
+@testitem "Products and solves check the cache and the operands before writing" begin
+    using MutatingFunctions, Test, LinearAlgebra
+
+    S, R, v = [2.0 1.0; 1.0 3.0], [1.0 2.0; 3.0 4.0; 5.0 7.0], [1.0, 2.0]
+    calls = [(*, 2.0, R), (*, R, 2.0), (*, 2.0, v), (*, S, v), (*, R, S), (*, v, v'), (*, v', S), (*, v, [1.0 2.0]),
+             (*, Diagonal(v), S), (\, S, v), (\, S, S), (\, lu(S), v), (\, lu(S), S), (\, R, [1.0, 2.0, 3.0]),
+             (\, 2.0, R), (/, R, S), (/, R, lu(S)), (/, R, 2.0)]
+    for (op, A, B) in calls
+        expected = op(A, B)
+        dims, n = size(expected), length(expected)
+        for wrong in ((n,), (1, n), (n, 1), reverse(dims), dims .+ 1, (3,), (1,))
+            wrong == dims && continue
+            c = fill(-7.0, wrong)
+            @test_throws DimensionMismatch apply!!(c, op, A, B)
+            @test apply_fixed!!(c, op, A, B) ≈ expected
+            @test all(==(-7.0), c)
+        end
+        for g in (apply!!, apply_fixed!!)
+            c = fill(-7.0, dims)
+            got = g(c, op, A, B)
+            @test got ≈ expected && size(got) == dims
+        end
+        c = fill(-7.0, dims)
+        @test apply!!(c, op, A, B) === c
+    end
+    # `apply_fixed!!` fills a cache of the right size for scalar multiples too.
+    c = zeros(3, 2)
+    @test apply_fixed!!(c, *, 2.0, R) === c && c == 2.0 * R
+    # A scalar result comes back as it is, whatever the cache.
+    for g in (apply!!, apply_fixed!!), c in ([-7.0], [-7.0;;], fill(-7.0, 3))
+        for (op, A, B) in ((*, v', v), (\, v, v), (*, 2.0, 3.0), (/, 3.0, 2.0))
+            @test g(c, op, A, B) === op(A, B)
+        end
+        @test all(==(-7.0), c)
+    end
+    # Operands that do not fit each other, with a cache that would fit the result:
+    # the missing rows must not come from the cache.
+    for g in (apply!!, apply_fixed!!), (op, A, B, dims) in (
+            (\, S, [1.0], (2,)), (\, S, ones(3), (2,)), (\, S, ones(1, 2), (2, 2)), (\, lu(S), [1.0], (2,)),
+            (/, ones(3, 1), S, (3, 2)), (*, S, ones(3), (2,)))
+        c = fill(-7.0, dims)
+        @test_throws DimensionMismatch op(A, B)
+        @test_throws DimensionMismatch g(c, op, A, B)
+        @test all(==(-7.0), c)
+    end
+end

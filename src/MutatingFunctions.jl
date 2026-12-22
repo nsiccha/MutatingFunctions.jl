@@ -156,7 +156,14 @@ _mark_fixed(cache) = cache <: AbstractVector ? :(_Fixed(cache)) : :cache
 
 # Copy a sized source into a vector destination. Callers decide which source
 # shapes and iterator traits can use this path; the copy itself is shared.
-_copyto_resized!(cache, source) = copyto!(_resize!(cache, length(source)), source)
+# `copyto!` handles a source that overlaps the destination, but resizing the
+# destination first can cut that source short.
+_copyto_resized!(fixed::_Fixed, source) = copyto!(_resize!(fixed, length(source)), source)
+function _copyto_resized!(cache, source)
+    length(cache) != length(source) && Base.mightalias(cache, source) &&
+        return _copyto_resized!(cache, collect(source))
+    copyto!(_resize!(cache, length(source)), source)
+end
 
 # A registered form that computes its result first resizes like any other.
 _store_resized!(cache::_VectorCache, r::AbstractVector) = _copyto_resized!(cache, r)
@@ -262,37 +269,54 @@ apply!!(cache::_VectorCache, ::typeof(fill), v, n::Integer) =
 apply!!(cache::_VectorCache, ::typeof(map), f::F, cs::Vararg{Any,N}) where {F,N} =
     _map!(cache, f, cs...)
 
-# A pointwise read of the same, unchanged vector is safe. Other views may
+# A pointwise read of the same, unchanged array is safe. Other views may
 # shift the read order or refer to the same storage more than once.
 @inline _unsafe_overlap(cache, a, n) =
-    !(cache === a && cache isa Union{StridedVector,BitVector} && length(cache) == n) &&
+    !(cache === a && cache isa Union{StridedArray,BitArray} && length(cache) == n) &&
     Base.mightalias(cache, a)
+
+# For a form that reads element `i` of its inputs no later than it writes element
+# `i`: the array to write its `n` elements to, and whether writing (or resizing)
+# would destroy input elements not read yet. If so, nothing was resized, and the
+# form has to compute the ordinary result before it stores it.
+@inline function _prepare_destination!(cache, n, inputs::Vararg{Any,N}) where {N}
+    dest = _destination(cache, n)
+    any(a -> _unsafe_overlap(dest, a, n), inputs) && return dest, true
+    _resize!(dest, n), false
+end
 
 # Only vectors always follow the shortest-input rule. Let map choose the
 # result shape and check compatibility for other collections.
 function _map!(cache, f::F, c::AbstractVector, cs::Vararg{AbstractVector,N}) where {F,N}
-    inputs = (c, cs...)
-    n = minimum(length, inputs)
-    dest = _destination(cache, n)
-    any(a -> _unsafe_overlap(dest, a, n), inputs) && return _store_resized!(dest, map(f, inputs...))
-    map!(f, _resize!(dest, n), c, cs...)
+    dest, overlap = _prepare_destination!(cache, minimum(length, (c, cs...)), c, cs...)
+    overlap ? _store_resized!(dest, map(f, c, cs...)) : map!(f, dest, c, cs...)
 end
 _map!(cache, f::F, cs::Vararg{Any,N}) where {F,N} = _store_resized!(cache, map(f, cs...))
 
+# The forms below take vectors only. Of a matrix, a tuple or an iterator, `sort`,
+# `reverse`, `cumsum`, `cumprod`, `accumulate` and `getindex` return another shape
+# or type than a vector, or throw: those calls belong to the copy fallback.
+
 # `sort`/`reverse` have no direct 2-buffer mutating form — copy into `cache`,
 # then mutate `cache` in place with the `!` counterpart.
-apply!!(cache::_VectorCache, ::typeof(sort), A; kwargs...) =
+apply!!(cache::_VectorCache, ::typeof(sort), A::AbstractVector; kwargs...) =
     sort!(_copyto_resized!(cache, A); kwargs...)
-apply!!(cache::_VectorCache, ::typeof(reverse), A) =
+apply!!(cache::_VectorCache, ::typeof(reverse), A::AbstractVector) =
     reverse!(_copyto_resized!(cache, A))
 
 # `cumsum`/`cumprod`/`accumulate` have a genuine 2-buffer mutating form — no copy needed.
-apply!!(cache::_VectorCache, ::typeof(cumsum), A; kwargs...) =
-    (dest = _resize!(cache, length(A)); cumsum!(dest, A; kwargs...); dest)
-apply!!(cache::_VectorCache, ::typeof(cumprod), A; kwargs...) =
-    (dest = _resize!(cache, length(A)); cumprod!(dest, A; kwargs...); dest)
-apply!!(cache::_VectorCache, ::typeof(accumulate), op::F, A; kwargs...) where {F} =
-    (dest = _resize!(cache, length(A)); accumulate!(op, dest, A; kwargs...); dest)
+function apply!!(cache::_VectorCache, ::typeof(cumsum), A::AbstractVector; kwargs...)
+    dest, overlap = _prepare_destination!(cache, length(A), A)
+    overlap ? _store_resized!(dest, cumsum(A; kwargs...)) : cumsum!(dest, A; kwargs...)
+end
+function apply!!(cache::_VectorCache, ::typeof(cumprod), A::AbstractVector; kwargs...)
+    dest, overlap = _prepare_destination!(cache, length(A), A)
+    overlap ? _store_resized!(dest, cumprod(A; kwargs...)) : cumprod!(dest, A; kwargs...)
+end
+function apply!!(cache::_VectorCache, ::typeof(accumulate), op::F, A::AbstractVector; kwargs...) where {F}
+    dest, overlap = _prepare_destination!(cache, length(A), A)
+    overlap ? _store_resized!(dest, accumulate(op, A; kwargs...)) : accumulate!(op, dest, A; kwargs...)
+end
 
 # `collect`/`copy` skip the intermediate allocation the generic fallback would
 # otherwise pay for (calling `f` first, then copying its result into `cache`).
@@ -304,9 +328,8 @@ _collect!(cache, itr, _) = _store_resized!(cache, collect(itr))
 apply!!(cache::_VectorCache, ::typeof(copy), A::AbstractVector) =
     _copyto_resized!(cache, A)
 @inline function apply!!(cache::_VectorCache, ::typeof(copy), A::_VectorView)
-    dest = _destination(cache, length(A))
-    Base.mightalias(dest, A) && return _store_resized!(dest, copy(A))
-    _copy_elements!(_resize!(dest, length(A)), A)
+    dest, overlap = _prepare_destination!(cache, length(A), A)
+    overlap ? _store_resized!(dest, copy(A)) : _copy_elements!(dest, A)
 end
 
 # Prepare the broadcast once: `broadcastable` can consume an iterator or run
@@ -325,13 +348,13 @@ function _broadcast!(cache::_VectorCache, bc)
     n = isempty(ax) ? 1 : length(first(ax))
     # Base protects reads during materialize!, too late if resizing changed
     # the inputs. Evaluate the prepared expression first in that case.
-    dest = _destination(cache, n)
-    if _unsafe_overlap(dest, bc, n)
+    dest, overlap = _prepare_destination!(cache, n, bc)
+    if overlap
         # An eager broadcast can already be a view into the cache.
         result = Base.unalias(dest, Broadcast.materialize(bc))
         Broadcast.materialize!(_resize!(dest, n), result)
     else
-        Broadcast.materialize!(_resize!(dest, n), bc)
+        Broadcast.materialize!(dest, bc)
     end
     dest
 end
@@ -345,9 +368,9 @@ end
 # Linear and row gathers differ only in the scalar index before the selection.
 # Keep the scalar reads: composing a view of a view with the indices allocates
 # and can mix constant indices into a differentiable store under Enzyme.
-apply!!(cache::_VectorCache, ::typeof(getindex), A, idx::AbstractVector{<:Integer}) =
+apply!!(cache::_VectorCache, ::typeof(getindex), A::AbstractArray, idx::AbstractVector{<:Integer}) =
     _gather!(cache, A, (), idx)
-apply!!(cache::_VectorCache, ::typeof(getindex), A, mask::AbstractVector{Bool}) =
+apply!!(cache::_VectorCache, ::typeof(getindex), A::AbstractArray, mask::AbstractVector{Bool}) =
     _gather!(cache, A, (), _check_mask(mask, length(A)))
 apply!!(cache::_VectorCache, ::typeof(getindex), A::AbstractMatrix,
         i::Integer, idx::AbstractVector{<:Integer}) =
@@ -388,61 +411,89 @@ end
 end
 
 # --- LinearAlgebra -----------------------------------------------------------
-# A * B → mul!(cache, A, B); `cache` must already be sized to the result shape
-# (mul! never resizes — the same pre-sized convention `mul!` itself expects).
-apply!!(cache::AbstractVecOrMat, ::typeof(*), A, B) = (mul!(cache, A, B); cache)
+# Products and solves write an array result into a cache of exactly its size and
+# never resize. For any other size, `apply!!` throws before it writes anything and
+# `apply_fixed!!` returns the ordinary result. Both return a scalar as it is.
+apply!!(cache::AbstractVecOrMat, ::typeof(*), A, B) = _apply_sized!(_mul!, cache, *, A, B)
+apply!!(cache::AbstractVecOrMat, ::typeof(\), A, B) = _apply_sized!(_ldiv!, cache, \, A, B)
+apply!!(cache::AbstractVecOrMat, ::typeof(/), A, B) = _apply_sized!(_rdiv!, cache, /, A, B)
+apply_fixed!!(cache::AbstractVecOrMat, op::Union{typeof(*),typeof(\),typeof(/)}, A, B) =
+    size(cache) == _result_size(op, A, B) ? apply!!(cache, op, A, B) : op(A, B)
+
+@inline function _apply_sized!(form!::F, cache, op::G, A, B) where {F,G}
+    dims = _result_size(op, A, B)
+    dims === () && return op(A, B)
+    dims === nothing || _check_size(cache, dims)
+    form!(cache, A, B)
+end
+
+# The size of the ordinary result: `()` for a scalar, and `nothing` for operands
+# without a rule here, whose result may have any size.
+_result_size(op, A, B) = nothing
+_result_size(::typeof(*), A::AbstractMatrix, B::AbstractVector) = (size(A, 1),)
+_result_size(::typeof(*), A::AbstractVecOrMat, B::AbstractMatrix) = (size(A, 1), size(B, 2))
+_result_size(::typeof(*), ::Union{Adjoint{<:Any,<:AbstractVector},Transpose{<:Any,<:AbstractVector}},
+             ::AbstractVector) = ()
+_result_size(::typeof(*), ::Number, B::AbstractArray) = size(B)
+_result_size(::typeof(*), A::AbstractArray, ::Number) = size(A)
+_result_size(::typeof(*), ::Number, ::Number) = ()
+_result_size(::typeof(\), A::Union{AbstractMatrix,LU}, B::AbstractVecOrMat) =
+    (size(A, 2), Base.tail(size(B))...)
+_result_size(::typeof(/), A::AbstractMatrix, B::Union{AbstractMatrix,LU}) =
+    (size(A, 1), size(B, 1))
+
+_check_size(cache, dims) =
+    size(cache) == dims || throw(DimensionMismatch("cache size $(size(cache)) does not match result size $dims"))
+
+# A product reads its operands again after writing part of the result, so an
+# operand that shares memory with the cache gives wrong numbers or an error from
+# BLAS. A scalar multiple reads only the element it writes.
+@inline function _mul!(cache, A, B)
+    n = length(cache)
+    overlap = A isa Number || B isa Number ?
+        _unsafe_overlap(cache, A, n) || _unsafe_overlap(cache, B, n) :
+        Base.mightalias(cache, A) || Base.mightalias(cache, B)
+    overlap && return _copy_solution!(cache, A * B)
+    mul!(cache, A, B)
+    cache
+end
 
 # Square matrices retain the LU path; other operand families delegate to the
 # allocating operation so Base chooses the appropriate solve (e.g. QR for a
-# rectangular matrix). All array solutions still require a pre-sized cache.
-apply!!(cache::AbstractVecOrMat, ::typeof(\), A, B) =
-    _ldiv!(cache, A, B)
-function _ldiv!(cache, A::AbstractMatrix, B)
+# rectangular matrix). `ldiv!` copies `B` into the cache unchecked: a `B` with too
+# few rows would be completed from the cache's old contents.
+function _ldiv!(cache, A::Union{AbstractMatrix,LU}, B::AbstractVecOrMat)
     size(A, 1) == size(A, 2) || return _copy_solution!(cache, A \ B)
-    ldiv!(cache, lu(A), B)
+    size(A, 1) == size(B, 1) ||
+        throw(DimensionMismatch("left division requires equal row counts, got $(size(A, 1)) and $(size(B, 1))"))
+    ldiv!(cache, _lu(cache, A), B)
     cache
 end
-_ldiv!(cache, A::LU, B) = (ldiv!(cache, A, B); cache)
 _ldiv!(cache, A, B) = _copy_solution!(cache, A \ B)
 
 # Right division has the same square-LU fast path and allocating fallback.
-apply!!(cache::AbstractVecOrMat, ::typeof(/), A, B) =
-    _rdiv!(cache, A, B)
 function _rdiv!(cache, A::AbstractMatrix, B::Union{AbstractMatrix,LU})
     size(B, 1) == size(B, 2) || return _copy_solution!(cache, A / B)
     size(A, 2) == size(B, 2) ||
         throw(DimensionMismatch("right division requires equal column counts, got $(size(A, 2)) and $(size(B, 2))"))
-    _check_solution_size(cache, A)
-    factors = B isa LU ? B : lu(B)
+    factors = _lu(cache, B)
     copyto!(cache, A)
     rdiv!(cache, factors)
     cache
 end
 _rdiv!(cache, A, B) = _copy_solution!(cache, A / B)
 
-_check_solution_size(cache, result) =
-    size(cache) == size(result) || throw(DimensionMismatch("cache size $(size(cache)) does not match solution size $(size(result))"))
+# Factors to solve with that stay intact while `cache` is written: after
+# `F = lu!(A)`, `A` holds the factors.
+_lu(cache, A) = lu(A)
+_lu(cache, F::LU) = Base.mightalias(cache, F.factors) ? copy(F) : F
+
 function _copy_solution!(cache, result::AbstractArray)
-    _check_solution_size(cache, result)
+    _check_size(cache, size(result))
     copyto!(cache, result)
     cache
 end
 _copy_solution!(_, result) = result
-
-# Products and solves need a cache of the result's size, so `apply_fixed!!`
-# checks the size first. `x' * y` is a scalar, and operands without a rule here
-# may have any result: both get the ordinary call.
-apply_fixed!!(cache::AbstractVecOrMat, op::Union{typeof(*),typeof(\),typeof(/)}, A, B) =
-    size(cache) == _result_size(op, A, B) ? apply!!(cache, op, A, B) : op(A, B)
-_result_size(op, A, B) = nothing
-_result_size(::typeof(*), A::AbstractMatrix, B::AbstractVector) = (size(A, 1),)
-_result_size(::typeof(*), A::AbstractVecOrMat, B::AbstractMatrix) = (size(A, 1), size(B, 2))
-_result_size(::typeof(*), ::Union{Adjoint{<:Any,<:AbstractVector},Transpose{<:Any,<:AbstractVector}},
-             ::AbstractVector) = nothing
-_result_size(::typeof(\), A::Union{AbstractMatrix,LU}, B::AbstractVecOrMat) =
-    (size(A, 2), Base.tail(size(B))...)
-_result_size(::typeof(/), A::AbstractMatrix, B::Union{AbstractMatrix,LU}) =
-    (size(A, 1), size(B, 1))
 
 # --- Random ------------------------------------------------------------------
 # rand(n) / randn(n) → resize `cache` to `n`, then fill it in place.
@@ -454,8 +505,13 @@ apply!!(cache::_VectorCache, ::typeof(randn), n::Integer) =
 # --- Statistics --------------------------------------------------------------
 # quantile(v, p::AbstractVector) → a vector of quantiles, written into `cache`.
 # quantile! needs mutable sorting storage; only the output cache is ours to
-# mutate, so collect a private workspace as the allocating quantile call does.
-apply!!(cache::_VectorCache, ::typeof(Statistics.quantile), v, p::AbstractVector) =
-    (dest = _resize!(cache, length(p)); Statistics.quantile!(dest, collect(v), p); dest)
+# mutate, so collect a private workspace as the allocating quantile call does,
+# before the cache is resized: it may hold the data.
+function apply!!(cache::_VectorCache, ::typeof(Statistics.quantile), v, p::AbstractVector)
+    workspace = collect(v)
+    dest, overlap = _prepare_destination!(cache, length(p), p)
+    overlap ? _store_resized!(dest, Statistics.quantile(workspace, p)) :
+              Statistics.quantile!(dest, workspace, p)
+end
 
 end # module

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.11
+
+- `sort`, `reverse`, `cumsum`, `cumprod`, `accumulate`, `quantile` and `*` give
+  the ordinary result when the cache shares memory with an input. `S * x` into
+  `x` returned zeros, `quantile(c, [0.5])` into `c` read only the first element
+  of `c`, and a form that shrank the cache read a view past the end of its data.
+  `\` and `/` are also safe with a cache that holds the factors of their `LU`
+  operand, as it does after `F = lu!(c)`.
+- `sort`, `reverse`, `cumsum`, `cumprod`, `accumulate` and `A[idx]` with a vector
+  cache return what Base returns for a matrix, a tuple or an iterator. Before,
+  they threw or returned a vector. These calls now resolve to the generic
+  fallback, like `copy` of a matrix.
+- `*` and `\` throw a `DimensionMismatch` for every cache of the wrong size
+  before they write to it. A scalar times a `3 × 2` matrix used to fill a `2 × 3`
+  cache with scrambled values, and other calls threw a `MethodError` or
+  `BoundsError`, some after overwriting the cache. `x' * y` returns its scalar.
+- `S \ b` throws when `b` has the wrong number of rows. With too few, the
+  solution was computed from values left over in the cache.
+- `apply_fixed!!` fills a cache of the right size for a scalar times an array.
+
 ## 0.1.10
 
 - `apply!!` and `apply_fixed!!` reuse a matching dense cache for three more
