@@ -462,33 +462,37 @@ end
 
 # Square matrices retain the LU path; other operand families delegate to the
 # allocating operation so Base chooses the appropriate solve (e.g. QR for a
-# rectangular matrix). `ldiv!` copies `B` into the cache unchecked: a `B` with too
-# few rows would be completed from the cache's old contents.
+# rectangular matrix), as does a cache that holds the factors. `ldiv!` copies `B`
+# into the cache unchecked: a `B` with too few rows would be completed from the
+# cache's old contents.
 function _ldiv!(cache, A::Union{AbstractMatrix,LU}, B::AbstractVecOrMat)
-    size(A, 1) == size(A, 2) || return _copy_solution!(cache, A \ B)
+    size(A, 1) == size(A, 2) && !_holds_factors(cache, A) ||
+        return _copy_solution!(cache, A \ B)
     size(A, 1) == size(B, 1) ||
         throw(DimensionMismatch("left division requires equal row counts, got $(size(A, 1)) and $(size(B, 1))"))
-    ldiv!(cache, _lu(cache, A), B)
+    ldiv!(cache, A isa LU ? A : lu(A), B)
     cache
 end
 _ldiv!(cache, A, B) = _copy_solution!(cache, A \ B)
 
 # Right division has the same square-LU fast path and allocating fallback.
 function _rdiv!(cache, A::AbstractMatrix, B::Union{AbstractMatrix,LU})
-    size(B, 1) == size(B, 2) || return _copy_solution!(cache, A / B)
+    size(B, 1) == size(B, 2) && !_holds_factors(cache, B) ||
+        return _copy_solution!(cache, A / B)
     size(A, 2) == size(B, 2) ||
         throw(DimensionMismatch("right division requires equal column counts, got $(size(A, 2)) and $(size(B, 2))"))
-    factors = _lu(cache, B)
+    factors = B isa LU ? B : lu(B)
     copyto!(cache, A)
     rdiv!(cache, factors)
     cache
 end
 _rdiv!(cache, A, B) = _copy_solution!(cache, A / B)
 
-# Factors to solve with that stay intact while `cache` is written: after
-# `F = lu!(A)`, `A` holds the factors.
-_lu(cache, A) = lu(A)
-_lu(cache, F::LU) = Base.mightalias(cache, F.factors) ? copy(F) : F
+# After `F = lu!(A)`, `A` holds the factors, so a solve must not write to it. That
+# case takes the allocating solve: choosing here between `F` and a copy of it would
+# make Enzyme ask for runtime activity.
+_holds_factors(cache, A) = false
+_holds_factors(cache, F::LU) = Base.mightalias(cache, F.factors)
 
 function _copy_solution!(cache, result::AbstractArray)
     _check_size(cache, size(result))
