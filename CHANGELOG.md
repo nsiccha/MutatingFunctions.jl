@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.12
+
+- `\` and `/` are as accurate as Julia's. They factored every square matrix with
+  `lu`, which can lose most digits of a triangular one: 13 of 16 in the reported
+  `L \ z`. A dense matrix with only zeros above or below its diagonal is now
+  solved by substitution, as `A \ B` does. `Symmetric`, banded and other
+  structured matrices use Julia's own solve too.
+- Solves with a triangular or `Diagonal` matrix over dense storage run in the
+  cache and allocate nothing. At `d = 100`, `apply!!(c, \, L, z)` allocated
+  80,960 bytes.
+- A cache of another element type than the solution's gets the ordinary result,
+  converted. Before, the solve ran in the cache's precision.
+- `X / L` with a zero on the diagonal of a triangular `L` returns infinite or
+  `NaN` values, as in Julia. It threw a `SingularException` before.
+
 ## 0.1.11
 
 - `sort`, `reverse`, `cumsum`, `cumprod`, `accumulate`, `quantile` and `*` give
