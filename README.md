@@ -28,11 +28,11 @@ resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
 | `zeros` / `ones` | `fill!` cache with `zero`/`one` | eltype taken from `cache`                      |
 | `fill`           | `fill!` cache                   |                                                |
 | `map`            | `map!` for vectors              | sizes to the shortest vector. Other inputs use `map` and copy its result into the cache |
-| `sort`           | copy + `sort!`                  | no 2-buffer form; copies into `cache` first    |
-| `reverse`        | copy + `reverse!`               | no 2-buffer form; copies into `cache` first    |
-| `cumsum`         | `cumsum!`                       |                                                |
-| `cumprod`        | `cumprod!`                      |                                                |
-| `accumulate`     | `accumulate!`                   |                                                |
+| `sort`           | copy + `sort!`                  | of a vector; no 2-buffer form, so it copies into `cache` first |
+| `reverse`        | copy + `reverse!`               | of a vector; no 2-buffer form, so it copies into `cache` first |
+| `cumsum`         | `cumsum!`                       | of a vector                                    |
+| `cumprod`        | `cumprod!`                      | of a vector                                    |
+| `accumulate`     | `accumulate!`                   | over a vector                                  |
 | `collect`        | `copyto!` for sized iterators   | unknown-length iterators use `collect` and copy its result into the cache |
 | `copy`           | `copyto!` for vectors           | pass `vec(A)` for a flat copy of a matrix. A contiguous `Vector` view is copied element by element |
 | `broadcast`      | prepare once + `materialize!`   | resizes vector caches. Other caches must match the result axes for reuse |
@@ -40,7 +40,7 @@ resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
 | `+` with `λ * I` | copy + add to the diagonal      | LinearAlgebra; a square `Matrix` plus a `UniformScaling` |
 | `permutedims`    | elementwise copy                | a `Matrix`, or a contiguous `Vector` view reshaped to one |
 | `getindex`       | elementwise gather              | `A[idx]` and `A[i, idx]`; integer or `Bool` mask; scalar reads, so a `SubArray`/`ReshapedArray` source is Enzyme-safe |
-| `*`              | `mul!`                          | LinearAlgebra; `cache` pre-sized               |
+| `*`              | `mul!`                          | LinearAlgebra; array result requires pre-sized `cache` |
 | `\`              | `ldiv!` against `lu(A)` for square matrices | LinearAlgebra; other operands use `A \ B`; array result requires pre-sized `cache` |
 | `/`              | copy + `rdiv!` for a matrix divided by a square matrix or its LU factorization | checks operand and cache dimensions first. Other operands use `A / B`. Array results require a pre-sized `cache` |
 | `rand`           | `rand!`                         | Random                                         |
@@ -66,11 +66,16 @@ Broadcast uses the axes determined by the inputs. A cache from a previous
 `2 × 3` result stays untouched when the next result has size `2 × 1`. Use
 `broadcast!` directly to expand a singleton dimension across a larger destination.
 
-The cache must be writable and separate from any input you want to keep.
-Vector `map`, `broadcast` and the registered gathers protect unread array
-elements when storage overlaps. This can require a temporary result. For
-example, `apply!!(c, getindex, c, [3, 1])` on `c = [10, 20, 30]` reads both
-original values before shrinking `c` to `[30, 10]`.
+The cache must be writable and separate from any input you want to keep. The
+result is right even if the cache shares memory with an input, which can require
+a temporary result. For example, `apply!!(c, getindex, c, [3, 1])` on
+`c = [10, 20, 30]` reads both original values before shrinking `c` to
+`[30, 10]`. This relies on Julia recognizing the overlap: it does for arrays and
+their views, reshapes and transposes, but not for an array that a function or an
+iterator refers to.
+
+`*`, `\` and `/` need a cache of the result's size. `apply!!` throws a
+`DimensionMismatch` for any other array result, before it writes to the cache.
 
 ## When a buffer must keep its length
 
