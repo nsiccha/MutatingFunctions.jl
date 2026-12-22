@@ -1,6 +1,7 @@
 module MutatingFunctions
 
-import LinearAlgebra: AbstractVecOrMat, Adjoint, LU, Transpose, UniformScaling, mul!, ldiv!, rdiv!, lu
+import LinearAlgebra: AbstractVecOrMat, Adjoint, Diagonal, LU, LowerTriangular, Transpose, UniformScaling,
+    UnitLowerTriangular, UnitUpperTriangular, UpperTriangular, istril, istriu, ldiv!, lu, mul!, rdiv!
 import Random: rand, randn, rand!, randn!
 import Statistics
 
@@ -460,39 +461,52 @@ _check_size(cache, dims) =
     cache
 end
 
-# Square matrices retain the LU path; other operand families delegate to the
-# allocating operation so Base chooses the appropriate solve (e.g. QR for a
-# rectangular matrix), as does a cache that holds the factors. `ldiv!` copies `B`
-# into the cache unchecked: a `B` with too few rows would be completed from the
-# cache's old contents.
-function _ldiv!(cache, A::Union{AbstractMatrix,LU}, B::AbstractVecOrMat)
-    size(A, 1) == size(A, 2) && !_holds_factors(cache, A) ||
-        return _copy_solution!(cache, A \ B)
-    size(A, 1) == size(B, 1) ||
-        throw(DimensionMismatch("left division requires equal row counts, got $(size(A, 1)) and $(size(B, 1))"))
-    ldiv!(cache, A isa LU ? A : lu(A), B)
-    cache
-end
+# A solve takes the steps of Julia's `\` and `/`, so it is as accurate. What Julia
+# solves in its result's own storage is solved in the cache: an `LU`, and a
+# triangular or diagonal matrix over strided storage. A dense square matrix is
+# factored first, unless it has only zeros above or below its diagonal: Julia
+# then substitutes, where `lu` may exchange rows and lose most digits. Everything
+# else is Julia's own solve, copied into the cache.
+const _Strided = Union{StridedMatrix,Adjoint{<:Any,<:StridedMatrix},Transpose{<:Any,<:StridedMatrix}}
+const _Solvable = Union{LU,Diagonal{<:Any,<:StridedVector},
+    LowerTriangular{<:Any,<:_Strided},UnitLowerTriangular{<:Any,<:_Strided},
+    UpperTriangular{<:Any,<:_Strided},UnitUpperTriangular{<:Any,<:_Strided}}
+
 _ldiv!(cache, A, B) = _copy_solution!(cache, A \ B)
-
-# Right division has the same square-LU fast path and allocating fallback.
-function _rdiv!(cache, A::AbstractMatrix, B::Union{AbstractMatrix,LU})
-    size(B, 1) == size(B, 2) && !_holds_factors(cache, B) ||
-        return _copy_solution!(cache, A / B)
-    size(A, 2) == size(B, 2) ||
-        throw(DimensionMismatch("right division requires equal column counts, got $(size(A, 2)) and $(size(B, 2))"))
-    factors = B isa LU ? B : lu(B)
-    copyto!(cache, A)
-    rdiv!(cache, factors)
+_ldiv!(cache, A::_Strided, B::AbstractVecOrMat) =
+    _needs_lu(A) ? _ldiv!(cache, lu(A), B) : _copy_solution!(cache, A \ B)
+function _ldiv!(cache, A::_Solvable, B::AbstractVecOrMat)
+    _solves_in(cache, A, size(B, 1), Base.promote_op(\, eltype(A), eltype(B))) &&
+        !_unsafe_overlap(cache, B, length(cache)) ||
+        return _copy_solution!(cache, A \ B)
+    ldiv!(cache, A, B)
     cache
 end
-_rdiv!(cache, A, B) = _copy_solution!(cache, A / B)
 
-# After `F = lu!(A)`, `A` holds the factors, so a solve must not write to it. That
-# case takes the allocating solve: choosing here between `F` and a copy of it would
-# make Enzyme ask for runtime activity.
-_holds_factors(cache, A) = false
-_holds_factors(cache, F::LU) = Base.mightalias(cache, F.factors)
+_rdiv!(cache, A, B) = _copy_solution!(cache, A / B)
+_rdiv!(cache, A::AbstractMatrix, B::_Strided) =
+    _needs_lu(B) ? _rdiv!(cache, A, lu(B)) : _copy_solution!(cache, A / B)
+function _rdiv!(cache, A::AbstractMatrix, B::_Solvable)
+    _solves_in(cache, B, size(A, 2), Base.promote_op(/, eltype(A), eltype(B))) ||
+        return _copy_solution!(cache, A / B)
+    copyto!(cache, A)
+    rdiv!(cache, B)
+    cache
+end
+
+_needs_lu(A) = size(A, 1) == size(A, 2) && !istril(A) && !istriu(A)
+
+# Whether `F` can solve in the cache for a right-hand side of length `n`: `F` is
+# `n × n`, the cache has the solution's element type `T`, and writing to it leaves
+# `F` intact. A shorter right-hand side would be completed from the cache's old
+# contents. After `F = lu!(c)`, `c` holds the factors. Such a cache takes the
+# allocating solve: choosing here between `F` and a copy of it would make Enzyme
+# ask for runtime activity.
+@inline _solves_in(cache, F, n, ::Type{T}) where {T} =
+    size(F, 1) == size(F, 2) == n && eltype(cache) === T && !Base.mightalias(cache, _storage(F))
+# Julia 1.10's `mightalias` does not look inside a triangular or diagonal matrix.
+_storage(F::LU) = F.factors
+_storage(F) = parent(F)
 
 function _copy_solution!(cache, result::AbstractArray)
     _check_size(cache, size(result))

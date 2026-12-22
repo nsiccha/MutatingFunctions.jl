@@ -80,7 +80,14 @@ end
         ("S \\ M into M", () -> (c = copy(M); (c, \, S, c))), ("M / S into M", () -> (c = copy(M); (c, /, c, S))),
         ("M / S into S", () -> (c = copy(S); (c, /, M, c))),
         ("lu!(c) \\ M into c", () -> (c = copy(S); (c, \, lu!(c), M))),
-        ("M / lu!(c) into c", () -> (c = copy(S); (c, /, M, lu!(c))))]
+        ("M / lu!(c) into c", () -> (c = copy(S); (c, /, M, lu!(c)))),
+        ("L \\ x into x", () -> (c = x(); (c, \, LowerTriangular(S), c))),
+        ("L \\ reversed x into x", () -> (c = x(); (c, \, LowerTriangular(S), view(c, 2:-1:1)))),
+        ("L \\ M into L", () -> (c = copy(S); (c, \, LowerTriangular(c), M))),
+        ("L' \\ M into L", () -> (c = copy(S); (c, \, LowerTriangular(c)', M))),
+        ("M / U into M", () -> (c = copy(M); (c, /, c, UpperTriangular(S)))),
+        ("M / U into U", () -> (c = copy(S); (c, /, M, UpperTriangular(c)))),
+        ("D \\ x into D", () -> (c = x(); (c, \, Diagonal(c), [3.0, 5.0])))]
     @testset "$name" for (name, call) in products, g in (apply!!, apply_fixed!!)
         _, op, A, B = call()
         expected = op(A, B)
@@ -104,7 +111,8 @@ end
     S, R, v = [2.0 1.0; 1.0 3.0], [1.0 2.0; 3.0 4.0; 5.0 7.0], [1.0, 2.0]
     calls = [(*, 2.0, R), (*, R, 2.0), (*, 2.0, v), (*, S, v), (*, R, S), (*, v, v'), (*, v', S), (*, v, [1.0 2.0]),
              (*, Diagonal(v), S), (\, S, v), (\, S, S), (\, lu(S), v), (\, lu(S), S), (\, R, [1.0, 2.0, 3.0]),
-             (\, 2.0, R), (/, R, S), (/, R, lu(S)), (/, R, 2.0)]
+             (\, 2.0, R), (/, R, S), (/, R, lu(S)), (/, R, 2.0), (\, LowerTriangular(S), v),
+             (\, UpperTriangular(S)', S), (/, R, UnitUpperTriangular(S)), (\, Diagonal(v), S), (/, R, Diagonal(v))]
     for (op, A, B) in calls
         expected = op(A, B)
         dims, n = size(expected), length(expected)
@@ -137,11 +145,62 @@ end
     # the missing rows must not come from the cache.
     for g in (apply!!, apply_fixed!!), (op, A, B, dims) in (
             (\, S, [1.0], (2,)), (\, S, ones(3), (2,)), (\, S, ones(1, 2), (2, 2)), (\, lu(S), [1.0], (2,)),
-            (/, ones(3, 1), S, (3, 2)), (*, S, ones(3), (2,)))
+            (/, ones(3, 1), S, (3, 2)), (*, S, ones(3), (2,)), (\, LowerTriangular(S), [1.0], (2,)),
+            (/, ones(3, 1), LowerTriangular(S), (3, 2)), (\, Diagonal(v), ones(3), (2,)))
         c = fill(-7.0, dims)
         @test_throws DimensionMismatch op(A, B)
         @test_throws DimensionMismatch g(c, op, A, B)
         @test all(==(-7.0), c)
+    end
+end
+
+@testitem "A solve is as accurate as Julia's" begin
+    using MutatingFunctions, Test, LinearAlgebra
+
+    # `lu` exchanges rows of this triangle and loses 13 digits.
+    e = [i == j ? 0.1 : sin(i + 2j) for i in 1:20, j in 1:20]
+    z, Z = [cos(3i) for i in 1:20], [cos(3i + j) for i in 1:20, j in 1:3]
+    L, U = LowerTriangular(e), UpperTriangular(e)
+    in_place = (L, U, L', transpose(U), LowerTriangular(e'), UnitLowerTriangular(e), UnitUpperTriangular(e),
+                LowerTriangular(view(e, 1:20, 1:20)), Diagonal(e[:, 1]), lu(e))
+    others = (Matrix(L), Matrix(U), Matrix(L)', Matrix(Diagonal(e)), e, e', Symmetric(e), Bidiagonal(e, :L),
+              Tridiagonal(e), LowerTriangular(Symmetric(e)), UpperHessenberg(e))
+    bytes(g::G, c, op::F, A, B) where {G,F} = @allocated g(c, op, A, B)
+    for A in (in_place..., others...), g in (apply!!, apply_fixed!!)
+        for (op, args) in ((\, (A, z)), (\, (A, Z)), (/, (Z', A)), (/, (copy(Z'), A)))
+            expected = op(args...)
+            c = fill(-7.0, size(expected))
+            @test g(c, op, args...) === c
+            @test isapprox(c, expected; rtol=1e-10)
+        end
+        any(a -> a === A, in_place) || continue
+        for (c, op, args) in ((similar(z), \, (A, z)), (similar(Z), \, (A, Z)), (zeros(3, 20), /, (copy(Z'), A)))
+            bytes(g, c, op, args...)
+            @test bytes(g, c, op, args...) == 0
+        end
+    end
+
+    # A cache of another element type gets the ordinary result, converted.
+    for A in (L, Matrix(L), e, lu(e))
+        @test apply!!(zeros(Float32, 20), \, A, z) == Float32.(A \ z)
+        @test apply!!(zeros(Float32, 3, 20), /, copy(Z'), A) ≈ Float32.(Z' / A)
+        @test apply!!(zeros(ComplexF64, 20), \, A, z) ≈ A \ z
+    end
+    @test apply!!(zeros(2), \, LowerTriangular([2 9; 1 4]), [2, 9]) == [1.0, 2.0]
+    @test apply!!(zeros(BigFloat, 20), \, LowerTriangular(big.(e)), z) ≈ LowerTriangular(big.(e)) \ z
+
+    # A zero on the diagonal: whatever Julia does, an error or an infinite result.
+    singular = [1.0 0.0; 1.0 0.0]
+    for (op, args) in ((\, (singular, [1.0, 1.0])), (\, (LowerTriangular(singular), [1.0, 1.0])),
+                       (/, ([1.0 2.0], singular)), (/, ([1.0 2.0], LowerTriangular(singular))),
+                       (\, (Diagonal([1.0, 0.0]), [1.0, 1.0])), (/, ([1.0 2.0], Diagonal([1.0, 0.0]))))
+        expected = try op(args...) catch err; typeof(err) end
+        c = op === (\) ? zeros(2) : zeros(1, 2)
+        if expected isa DataType
+            @test_throws expected apply!!(c, op, args...)
+        else
+            @test isequal(apply!!(c, op, args...), expected)
+        end
     end
 end
 

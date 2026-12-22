@@ -41,8 +41,8 @@ resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
 | `permutedims`    | elementwise copy                | a `Matrix`, or a contiguous `Vector` view reshaped to one |
 | `getindex`       | elementwise gather              | `A[idx]` and `A[i, idx]`; integer or `Bool` mask; scalar reads, so a `SubArray`/`ReshapedArray` source is Enzyme-safe |
 | `*`              | `mul!`                          | LinearAlgebra; array result requires pre-sized `cache` |
-| `\`              | `ldiv!` against `lu(A)` for square matrices | LinearAlgebra; other operands use `A \ B`; array result requires pre-sized `cache` |
-| `/`              | copy + `rdiv!` for a matrix divided by a square matrix or its LU factorization | checks operand and cache dimensions first. Other operands use `A / B`. Array results require a pre-sized `cache` |
+| `\`              | `ldiv!`                         | LinearAlgebra; solves in the cache with a triangular or diagonal matrix, an `LU`, or `lu(A)` of a dense square matrix ([below](#solves)); array result requires pre-sized `cache` |
+| `/`              | copy + `rdiv!`                  | like `\`, for a matrix divided by one of these  |
 | `rand`           | `rand!`                         | Random                                         |
 | `randn`          | `randn!`                        | Random                                         |
 | `quantile`       | `quantile!` on a private copy   | Statistics; preserves `v`, allocating sorting workspace while reusing the output cache |
@@ -76,6 +76,20 @@ iterator refers to.
 
 `*`, `\` and `/` need a cache of the result's size. `apply!!` throws a
 `DimensionMismatch` for any other array result, before it writes to the cache.
+
+## Solves
+
+`\` and `/` are as accurate as Julia's own. A `LowerTriangular`, `UpperTriangular`
+(or unit triangular) matrix over dense storage, a `Diagonal` and an `LU` solve in
+the cache and allocate nothing, if the cache has the solution's element type and
+shares no memory with the matrix or the factors.
+
+A dense square matrix is factored with `lu`, which allocates a copy of it. If it
+has only zeros above or below its diagonal, Julia substitutes instead, because
+`lu` can lose most digits there. That solution and those of all other matrices
+(rectangular, `Symmetric`, banded, sparse) come from `A \ B` or `A / B` and are
+copied into the cache. Wrap a triangular matrix in `LowerTriangular` or
+`UpperTriangular` to avoid the allocation.
 
 ## When a buffer must keep its length
 
