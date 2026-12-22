@@ -156,13 +156,15 @@ _mark_fixed(cache) = cache <: AbstractVector ? :(_Fixed(cache)) : :cache
 
 # Copy a sized source into a vector destination. Callers decide which source
 # shapes and iterator traits can use this path; the copy itself is shared.
-# `copyto!` handles a source that overlaps the destination, but resizing the
-# destination first can cut that source short.
+# `copyto!` handles a source that overlaps the destination. Growing before the
+# copy and shrinking after it never cuts such a source short. Copying the source
+# aside instead makes Enzyme's reverse pass allocate, even when nothing overlaps.
 _copyto_resized!(fixed::_Fixed, source) = copyto!(_resize!(fixed, length(source)), source)
 function _copyto_resized!(cache, source)
-    length(cache) != length(source) && Base.mightalias(cache, source) &&
-        return _copyto_resized!(cache, collect(source))
-    copyto!(_resize!(cache, length(source)), source)
+    n = length(source)
+    length(cache) < n && resize!(cache, n)
+    copyto!(cache, source)
+    _resize!(cache, n)
 end
 
 # A registered form that computes its result first resizes like any other.

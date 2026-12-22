@@ -144,3 +144,17 @@ end
         @test all(==(-7.0), c)
     end
 end
+
+@testitem "A cache that is resized for a copy keeps a source that overlaps it" begin
+    using MutatingFunctions: apply!!
+
+    # Shrinking to the source, growing to one that repeats elements, and equal lengths.
+    for f in (sort, reverse, copy, collect),
+            rows in (1:2, 2:3, 3:-1:1, [2, 2, 1, 3, 3, 1, 2], Int[])
+        cache = [3.0, 1.0, 2.0, 9.0]
+        source = view(cache, rows)
+        expected = f(collect(source))
+        @test apply!!(cache, f, source) === cache
+        @test cache == expected
+    end
+end
