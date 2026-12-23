@@ -9,6 +9,7 @@
         ("map", n -> (map, +, collect(1.0:n), collect(1.0:n+1))),
         ("map over a range and an iterator", n -> (map, x -> 2x, (Float64(i) for i in 1:n))),
         ("sort", n -> (sort, collect(float(n):-1:1))),
+        ("sortperm", n -> (sortperm, collect(float(n):-1:1))),
         ("reverse", n -> (reverse, collect(1.0:n))),
         ("cumsum", n -> (cumsum, collect(1.0:n))),
         ("cumprod", n -> (cumprod, collect(1.0:n))),

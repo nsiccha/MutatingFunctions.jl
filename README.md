@@ -30,6 +30,7 @@ resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
 | `map`            | `map!` for vectors              | sizes to the shortest vector. Other inputs use `map` and copy its result into the cache |
 | `sort`           | copy + `sort!`                  | of a vector; no 2-buffer form, so it copies into `cache` first |
 | `reverse`        | copy + `reverse!`               | of a vector; no 2-buffer form, so it copies into `cache` first |
+| `sortperm`       | `sortperm!` with `QuickSort`    | of a vector; the same permutation, without the scratch vector of `sortperm!`. Some calls still use Base's algorithm ([below](#sorting-positions)) |
 | `cumsum`         | `cumsum!`                       | of a vector                                    |
 | `cumprod`        | `cumprod!`                      | of a vector                                    |
 | `accumulate`     | `accumulate!`                   | over a vector                                  |
@@ -51,6 +52,28 @@ The result of an unregistered function is copied into a vector `cache` of the sa
 length (`f` still allocates its result). At any other length the copy is a new
 vector and the cache stays as it was, which costs a second allocation. Scalar
 results pass straight through.
+
+## Sorting positions
+
+`apply!!(cache, sortperm, v)` sorts the positions in `cache` and allocates
+nothing. `Base.sortperm!` on its own still takes a second vector of the same
+length on most calls. The permutation is the one `sortperm(v)` returns: equal
+elements keep their order, `-0.0` comes before `0.0`, and `NaN` comes last. `rev`
+and `by` work the same way.
+
+In-place sorting is somewhat slower than `sortperm` on long unsorted vectors:
+about 1.2 times its time for 4,000 random numbers and 1.5 times for 100,000. On a
+vector that is already sorted it takes up to 4 times as long. Pass
+`alg=Base.Sort.DEFAULT_UNSTABLE` to use Base's default algorithm and its scratch
+vector instead.
+
+Three calls still allocate:
+
+- A plain `Vector` of integers without keywords. Base counts few distinct
+  integers instead of sorting them, which is many times faster.
+- An order given as `lt` or `order`. `QuickSort` can read outside the vector if
+  that order is not strict, as with `lt = <=`, so Base's default algorithm runs.
+- A cache that shares memory with `v`, or whose elements are not integers.
 
 ## When a cache can be reused
 

@@ -10,6 +10,7 @@
     odd = (x for x in 1:3 if x != 2)
     calls = [(reverse, (A,), (;)), (reverse, (A,), (; dims=1)), (reverse, ((3.0, 1.0),), (;)),
              (sort, (A,), (; dims=1)), (sort, (A,), (;)),
+             (sortperm, (A,), (; dims=1)), (sortperm, (A,), (;)),
              (cumsum, (A,), (; dims=1)), (cumsum, (A,), (;)), (cumsum, ((1.0, 2.0),), (;)), (cumsum, (odd,), (;)),
              (cumprod, (A,), (; dims=2)), (cumprod, ((1.0, 2.0),), (;)),
              (accumulate, (+, A), (;)), (accumulate, (+, A), (; dims=1)), (accumulate, (+, (1.0, 2.0)), (;)),
@@ -42,7 +43,7 @@ end
 
     data() = [30.0, 10.0, 20.0, 40.0]
     views = [c -> c, c -> view(c, 3:4), c -> view(c, 4:-1:1), c -> view(c, [4, 4, 1, 1, 2, 2])]
-    forms = [(sort, a -> (a,)), (reverse, a -> (a,)), (collect, a -> (a,)), (copy, a -> (a,)),
+    forms = [(sort, a -> (a,)), (sortperm, a -> (a,)), (reverse, a -> (a,)), (collect, a -> (a,)), (copy, a -> (a,)),
              (cumsum, a -> (a,)), (cumprod, a -> (a,)), (accumulate, a -> (max, a)),
              (quantile, a -> (a, [0.5])), (quantile, a -> (a, [0.1, 0.5, 0.2, 0.9])),
              (map, a -> (-, a)), (broadcast, a -> (-, a))]
@@ -102,6 +103,65 @@ end
             bytes(g, c, args...)
             @test bytes(g, c, args...) == 0
         end
+    end
+end
+
+@testitem "sortperm sorts positions in the cache" begin
+    using MutatingFunctions, Test
+    using Random: Xoshiro
+
+    bytes(g::G, c, A; kws...) where {G} = @allocated g(c, sortperm, A; kws...)
+    rng = Xoshiro(1)
+    # Ties, signed zeros and NaN, on both sides of every length where Base changes
+    # its algorithm. `sortperm` keeps equal elements in order.
+    inputs(n) = (randn(rng, n), randn(rng, Float32, n), rand(rng, [-0.0, 0.0, NaN, -NaN, 1.0, -1.0, Inf], n),
+                 float.(rand(rng, 1:3, n)), collect(1.0:n), collect(float(n):-1:1), view(randn(rng, 2n), 1:2:2n),
+                 rand(rng, 1:3, n), rand(rng, Int, n), string.(rand(rng, 1:9, n)), rand(rng, [missing, 1.0, 2.0], n), 1:n)
+    for n in (0, 1, 2, 10, 11, 21, 50, 1000), A in inputs(n), g in (apply!!, apply_fixed!!)
+        before = copy(A)
+        c = fill(-7, n)
+        @test g(c, sortperm, A) === c && c == sortperm(A)
+        if nonmissingtype(eltype(A)) <: Real
+            for kws in ((; rev=true), (; by=abs), (; rev=true, by=abs), (; lt=(x, y) -> isless(y, x)),
+                        (; order=Base.Order.Reverse), (; alg=Base.Sort.DEFAULT_UNSTABLE))
+                @test g(c, sortperm, A; kws...) === c && c == sortperm(A; kws...)
+            end
+        end
+        @test isequal(A, before)
+        if A isa AbstractVector{<:AbstractFloat}
+            bytes(g, c, A); bytes(g, c, A; rev=true, by=abs)
+            @test bytes(g, c, A) == 0
+            @test bytes(g, c, A; rev=true, by=abs) == 0
+        end
+    end
+
+    # Other caches: too short, too long, and other element types.
+    A = [3.0, 1.0, 2.0]
+    for T in (Int, Int32, UInt8, Float64), len in (0, 3, 5)
+        c = fill(T(7), len)
+        @test apply!!(c, sortperm, A) === c && c == [2, 3, 1]
+        c = fill(T(7), len)
+        got = apply_fixed!!(c, sortperm, A)
+        @test got isa Vector{T} && got == [2, 3, 1] && (got === c) == (len == 3)
+        @test len == 3 || c == fill(T(7), len)
+    end
+
+    # The cache holds the values being sorted.
+    for g in (apply!!, apply_fixed!!), rows in (1:4, 4:-1:1)
+        c = [30, 10, 20, 40]
+        source = view(c, rows)
+        expected = sortperm(collect(source))
+        @test g(c, sortperm, source) === c && c == expected
+    end
+
+    # An order that is not strict must not read outside the vector.
+    struct Checked <: AbstractVector{Float64}
+        n::Int
+    end
+    Base.size(a::Checked) = (a.n,)
+    Base.getindex(a::Checked, i::Int) = 1 <= i <= a.n ? 0.0 : error("read at $i of $(a.n)")
+    for kws in ((; lt=<=), (; order=Base.Order.Lt(<=)))
+        @test sort(apply!!(Int[], sortperm, Checked(1000); kws...)) == 1:1000
     end
 end
 
@@ -208,7 +268,7 @@ end
     using MutatingFunctions: apply!!
 
     # Shrinking to the source, growing to one that repeats elements, and equal lengths.
-    for f in (sort, reverse, copy, collect),
+    for f in (sort, sortperm, reverse, copy, collect),
             rows in (1:2, 2:3, 3:-1:1, [2, 2, 1, 3, 3, 1, 2], Int[])
         cache = [3.0, 1.0, 2.0, 9.0]
         source = view(cache, rows)
