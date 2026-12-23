@@ -307,6 +307,24 @@ apply!!(cache::_VectorCache, ::typeof(sort), A::AbstractVector; kwargs...) =
 apply!!(cache::_VectorCache, ::typeof(reverse), A::AbstractVector) =
     reverse!(_copyto_resized!(cache, A))
 
+# `sortperm` orders equal elements by their position, so no two positions compare
+# equal and every correct sort gives the same permutation. `QuickSort` needs no
+# storage, while Base's default takes a second vector on most calls. An `alg`
+# keyword still wins. Base counts a plain vector of few distinct integers instead
+# of sorting it, which is 10 to 30 times faster for thousands of them, so a vector
+# of integers is left to Base.
+function apply!!(cache::_VectorCache, ::typeof(sortperm), A::AbstractVector; kwargs...)
+    dest = _destination(cache, length(A))
+    if !(eltype(dest) <: Integer) || (A isa Vector{<:Integer} && isempty(kwargs)) ||
+       Base.has_offset_axes(dest, A) || Base.mightalias(dest, A)
+        return _store_resized!(dest, sortperm(A; kwargs...))
+    end
+    sortperm!(_resize!(dest, length(A)), A; alg=_sortperm_alg(values(kwargs)), kwargs...)
+end
+# `QuickSort` reads past the end of the vector when an order is not strict, as with
+# `lt = <=`. Base's default does not, so an order from the caller gets that one.
+_sortperm_alg(kws) = haskey(kws, :lt) || haskey(kws, :order) ? Base.Sort.DEFAULT_UNSTABLE : QuickSort
+
 # `cumsum`/`cumprod`/`accumulate` have a genuine 2-buffer mutating form — no copy needed.
 function apply!!(cache::_VectorCache, ::typeof(cumsum), A::AbstractVector; kwargs...)
     dest, overlap = _prepare_destination!(cache, length(A), A)

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.13
+
+- `apply!!(cache, sortperm, v)` sorts the positions in `cache` and allocates
+  nothing. Before, the call ran `sortperm(v)`, which allocates about 16 KB for
+  1,000 random numbers, and copied its result. The permutation is the same. Long
+  random vectors take up to 1.5 times as long, sorted ones up to 4 times. A plain
+  integer vector, a custom `lt` or `order`, and a cache that shares memory with
+  `v` still allocate.
+
 ## 0.1.12
 
 - `\` and `/` are as accurate as Julia's. They factored every square matrix with
