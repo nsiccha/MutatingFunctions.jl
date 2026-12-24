@@ -57,6 +57,7 @@
             ps[3] isa TypeVar && continue                      # a forwarding method
             # Dense arithmetic and `permutedims` never resize; products and solves are below.
             any(f -> f <: ps[3], (typeof(*), typeof(\), typeof(/), typeof(+), typeof(-), typeof(permutedims))) && continue
+            typeof(copy) <: ps[3] && ps[2] <: Array && continue        # `copy` of other ranks: never resizes
             @test MutatingFunctions._Fixed{Vector{Float64}} <: ps[2]
             push!(registered, ps[3])
         end

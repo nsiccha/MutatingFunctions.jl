@@ -252,11 +252,12 @@ const _DenseMatrix = Union{Matrix,Base.ReshapedArray{<:Any,2,<:_VectorView}}
     cache
 end
 
-# Copy between arrays of equal length that share no memory, one element at a
-# time. With `copyto!` from a view, Enzyme's reverse pass allocates on every call
-# on Julia 1.12 and 1.13: 240 and 160 bytes per copy in a ReactiveKernels gradient.
+# Copy between arrays of equal axes that share no memory, one element at a time.
+# With `copyto!` from a view, Enzyme's reverse pass allocates on every call on
+# Julia 1.12 and 1.13: 240 and 160 bytes per copy in a ReactiveKernels gradient.
+# From a view of a matrix, `copyto!` is also several times slower.
 @inline function _copy_elements!(dest::Array, source)
-    for i in 1:length(source)
+    for i in eachindex(dest, source)
         @inbounds dest[i] = source[i]
     end
     dest
@@ -346,12 +347,24 @@ apply!!(cache::_VectorCache, ::typeof(collect), itr) =
 _collect!(cache, itr, ::Union{Base.HasLength,Base.HasShape{1}}) =
     _copyto_resized!(cache, itr)
 _collect!(cache, itr, _) = _store_resized!(cache, collect(itr))
-apply!!(cache::_VectorCache, ::typeof(copy), A::AbstractVector) =
-    _copyto_resized!(cache, A)
-@inline function apply!!(cache::_VectorCache, ::typeof(copy), A::_VectorView)
+@inline apply!!(cache::_VectorCache, ::typeof(copy), A::AbstractVector) = _copy_vector!(cache, A)
+_copy_vector!(cache, A) = _copyto_resized!(cache, A)
+@inline function _copy_vector!(cache, A::_VectorView)
     dest, overlap = _prepare_destination!(cache, length(A), A)
     overlap ? _store_resized!(dest, copy(A)) : _copy_elements!(dest, A)
 end
+
+# What `copy` turns into an `Array`: an array, a view of one, or a reshaped view.
+# A matrix, or an array of any other rank, fills a cache of its own size. A vector
+# fits the first of these two methods and the one above, so it needs the second.
+const _ArrayOrView{T,N} = Union{Array{T,N},SubArray{T,N,<:Array},
+    Base.ReshapedArray{T,N,<:SubArray{<:Any,<:Any,<:Array}}}
+@inline function apply!!(cache::Array{T,N}, ::typeof(copy), A::_ArrayOrView{<:Any,N}) where {T,N}
+    eltype(A) === T && axes(cache) == axes(A) && !Base.mightalias(cache, A) || return copy(A)
+    # `copyto!` also takes an array whose entries are not all defined.
+    A isa Array ? copyto!(cache, A) : _copy_elements!(cache, A)
+end
+@inline apply!!(cache::Vector, ::typeof(copy), A::_ArrayOrView{<:Any,1}) = _copy_vector!(cache, A)
 
 # Prepare the broadcast once: `broadcastable` can consume an iterator or run
 # user code. Check its natural axes before materialize! can expand singleton

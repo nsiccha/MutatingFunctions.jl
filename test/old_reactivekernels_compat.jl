@@ -14,7 +14,8 @@ const mf_arithmetic_methods = Set(
 using LinearAlgebra
 const former_rk_calls = let p = collect(1.0:6.0), A = [1.0 2.0; 3.0 4.0]
     [(zeros(2, 2), +, (A, 2.5I)), (zeros(2, 2), -, (A,)), (zeros(2, 2), permutedims, (A,)),
-     (zeros(3, 2), permutedims, (reshape(view(p, 1:6), 2, 3),)), (zeros(3), copy, (view(p, 2:4),))]
+     (zeros(3, 2), permutedims, (reshape(view(p, 1:6), 2, 3),)), (zeros(3), copy, (view(p, 2:4),)),
+     (zeros(3), copy, (p[2:4],)), (zeros(2, 2), copy, (A,))]
 end
 call_method((cache, op, args)) = which(apply!!, Tuple{typeof(cache),typeof(op),map(typeof, args)...})
 const mf_call_methods = map(call_method, former_rk_calls)
