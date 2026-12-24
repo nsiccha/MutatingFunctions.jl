@@ -346,12 +346,29 @@ apply!!(cache::_VectorCache, ::typeof(collect), itr) =
 _collect!(cache, itr, ::Union{Base.HasLength,Base.HasShape{1}}) =
     _copyto_resized!(cache, itr)
 _collect!(cache, itr, _) = _store_resized!(cache, collect(itr))
-apply!!(cache::_VectorCache, ::typeof(copy), A::AbstractVector) =
-    _copyto_resized!(cache, A)
-@inline function apply!!(cache::_VectorCache, ::typeof(copy), A::_VectorView)
+@inline apply!!(cache::_VectorCache, ::typeof(copy), A::AbstractVector) = _copy_vector!(cache, A)
+_copy_vector!(cache, A) = _copyto_resized!(cache, A)
+@inline function _copy_vector!(cache, A::_VectorView)
     dest, overlap = _prepare_destination!(cache, length(A), A)
     overlap ? _store_resized!(dest, copy(A)) : _copy_elements!(dest, A)
 end
+
+# What `copy` turns into an `Array`: an array, a view of one, or a reshaped view.
+# A matrix, or an array of any other rank, fills a cache of its own size. A vector
+# fits the first of these two methods and the one above, so it needs the second.
+const _ArrayOrView{T,N} = Union{Array{T,N},SubArray{T,N,<:Array},
+    Base.ReshapedArray{T,N,<:SubArray{<:Any,<:Any,<:Array}}}
+@inline function apply!!(cache::Array{T,N}, ::typeof(copy), A::_ArrayOrView{<:Any,N}) where {T,N}
+    eltype(A) === T && axes(cache) == axes(A) && !Base.mightalias(cache, A) || return copy(A)
+    # `copyto!` also takes an array whose entries are not all defined, but from a
+    # view it is several times slower than this loop.
+    A isa Array && return copyto!(cache, A)
+    for i in eachindex(cache, A)
+        @inbounds cache[i] = A[i]
+    end
+    cache
+end
+@inline apply!!(cache::Vector, ::typeof(copy), A::_ArrayOrView{<:Any,1}) = _copy_vector!(cache, A)
 
 # Prepare the broadcast once: `broadcastable` can consume an iterator or run
 # user code. Check its natural axes before materialize! can expand singleton

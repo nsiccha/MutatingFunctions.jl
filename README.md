@@ -35,7 +35,7 @@ resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
 | `cumprod`        | `cumprod!`                      | of a vector                                    |
 | `accumulate`     | `accumulate!`                   | over a vector                                  |
 | `collect`        | `copyto!` for sized iterators   | unknown-length iterators use `collect` and copy its result into the cache |
-| `copy`           | `copyto!` for vectors           | pass `vec(A)` for a flat copy of a matrix. A contiguous `Vector` view is copied element by element |
+| `copy`           | `copyto!`, or elementwise from a view | a vector resizes a vector cache. A matrix or an array of another rank, also a view or a reshaped view of one, needs a cache of its size and element type. Pass `vec(A)` for a flat copy |
 | `broadcast`      | prepare once + `materialize!`   | resizes vector caches. Other caches must match the result axes for reuse |
 | `+` / `-`        | `broadcast!`                    | binary dense-array `+`/`-`, addition of three or more arrays, and unary `-` |
 | `+` with `λ * I` | copy + add to the diagonal      | LinearAlgebra; a square `Matrix` plus a `UniformScaling` |

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.14
+
+- `apply!!(cache, copy, A)` and `apply_fixed!!` copy a matrix, or an array of any
+  other rank, into the cache and allocate nothing, as they already did for a
+  vector. `A` can also be a view of an array or a reshaped view. Before, every
+  such call made a new array: 1,808 bytes for a `100 × 2` matrix. The cache needs
+  the size and element type of `A`. If it does not have them, or shares memory
+  with `A`, the call still returns a new array and leaves the cache as it was.
+
 ## 0.1.13
 
 - `apply!!(cache, sortperm, v)` sorts the positions in `cache` and allocates

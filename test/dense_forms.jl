@@ -108,3 +108,51 @@ end
         @test got == p[r] && c == p
     end
 end
+
+@testitem "copy of a matrix or of an array of another rank" begin
+    using MutatingFunctions, Test
+
+    generic = which(apply!!, Tuple{Any,Any,Vararg{Any}})
+    bytes(g::G, c, A) where {G} = @allocated g(c, copy, A)
+    X, T, p = reshape(collect(1.0:12.0), 4, 3), reshape(collect(1.0:24.0), 2, 3, 4), collect(1.0:12.0)
+    sources = [X, T, fill(2.0), zeros(2, 0), ["a" "b"; "c" "d"],
+               view(X, :, 2:3), view(X, 2:3, :), view(X, [3, 1], :), view(T, :, :, 2), view(p, 3),
+               reshape(view(p, 2:7), 2, 3), reshape(view(p, 1:2:12), 3, 2)]
+    @testset "$(summary(A)) through $g" for A in sources, g in (apply!!, apply_fixed!!)
+        before, expected = deepcopy(A), copy(A)
+        # ReactiveKernels keeps a buffer only for a call with a method of its own.
+        @test which(apply!!, Tuple{typeof(expected),typeof(copy),typeof(A)}) !== generic
+        c = similar(expected)
+        @test (@inferred g(c, copy, A)) === c && c == expected && A == before
+        bytes(g, c, A)
+        @test bytes(g, c, A) == 0
+        ndims(A) == 0 && continue
+        # Another size: the ordinary result, and the cache stays as it was.
+        wrong = fill(one(eltype(A)), size(A) .+ 1)      # `one(String)` is ""
+        kept = copy(wrong)
+        got = @inferred g(wrong, copy, A)
+        @test got == expected && typeof(got) === typeof(expected) && wrong == kept
+    end
+
+    for g in (apply!!, apply_fixed!!)
+        # The same number of elements in another shape, and another element type.
+        c = zeros(3, 4)
+        @test g(c, copy, X) == X && c == zeros(3, 4)
+        c = zeros(Float32, 4, 3)
+        @test g(c, copy, X)::Matrix{Float64} == X && c == zeros(Float32, 4, 3)
+        # An entry that is not defined stays so, as in Base.
+        c = ["a" "b"]
+        @test g(c, copy, Matrix{String}(undef, 1, 2)) === c && !isassigned(c, 1)
+        # A source that shares memory with the cache.
+        for source in (c -> c, c -> view(c, 4:-1:1, :), c -> reshape(view(c, 12:-1:1), 4, 3))
+            c = copy(X)
+            expected = copy(source(c))
+            @test g(c, copy, source(c)) == expected && c == X
+        end
+        # What `copy` does not turn into an `Array`, and a lazy transpose.
+        for A in (X .> 2, X')
+            got = g(zeros(size(A)), copy, A)
+            @test got == A && typeof(got) === typeof(copy(A))
+        end
+    end
+end
