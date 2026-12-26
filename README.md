@@ -36,7 +36,7 @@ resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
 | `accumulate`     | `accumulate!`                   | over a vector                                  |
 | `collect`        | `copyto!` for sized iterators   | unknown-length iterators use `collect` and copy its result into the cache |
 | `copy`           | `copyto!`, or elementwise from a view | a vector resizes a vector cache. A matrix or an array of another rank, also a view or a reshaped view of one, needs a cache of its size and element type. Pass `vec(A)` for a flat copy |
-| `broadcast`      | prepare once + `materialize!`   | resizes vector caches. Other caches must match the result axes for reuse |
+| `broadcast`      | prepare once + `materialize!`   | resizes a vector cache only for vector results. Other caches must match the result axes for reuse |
 | `+` / `-`        | `broadcast!`                    | binary dense-array `+`/`-`, addition of three or more arrays, and unary `-` |
 | `+` with `λ * I` | copy + add to the diagonal      | LinearAlgebra; a square `Matrix` plus a `UniformScaling` |
 | `permutedims`    | elementwise copy                | a `Matrix`, or a contiguous `Vector` view reshaped to one |
@@ -84,6 +84,12 @@ unchanged. For example, adding two Boolean vectors returns an integer vector
 even with a Boolean cache. Mixed element types, mixed ranks and structured
 arrays retain the generic copy fallback, which converts elements to the cache's
 element type.
+
+When `broadcast` returns a scalar or tuple, both `apply!!` and `apply_fixed!!`
+return that result and leave a vector cache untouched. For example,
+`apply!!(c, broadcast, +, (1, 2), 1)` returns `(2, 3)`. Mixing the tuple with
+a vector, as in `apply!!(c, broadcast, +, (1, 2), [1, 1])`, fills `c` with
+`[2, 3]` instead.
 
 Broadcast uses the axes determined by the inputs. A cache from a previous
 `2 × 3` result stays untouched when the next result has size `2 × 1`. Use

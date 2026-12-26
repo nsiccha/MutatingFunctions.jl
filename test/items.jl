@@ -99,9 +99,8 @@
         c = [1.0, 2.0]
         @test apply!!(c, broadcast, +, Float64[], 1.0) === c && isempty(c)
         @test apply!!(Float64[], broadcast, +, [1.0], Float64[]) == Float64[]
-        # Tuples and non-array iterables have a length too; functions, types and
-        # strings are scalars.
-        @test apply!!(Float64[], broadcast, +, (1.0, 2.0), 1.0) == [2.0, 3.0]
+        # A tuple mixed with a vector still produces a vector.
+        @test apply!!(c, broadcast, +, (1.0, 2.0), v2) === c && c == [2.0, 4.0]
         @test apply!!(Float64[], broadcast, +, (x for x in v2), 1.0) == [2.0, 3.0]
         @test apply!!(Float64[], broadcast, (g, x) -> g(x), abs, [-1.0, 2.0]) == [1.0, 2.0]
         @test apply!!(Float64[], broadcast, (T, x) -> T(x), Float64, [1, 2]) == [1.0, 2.0]
@@ -148,6 +147,30 @@
     end
 end
 
+@testitem "Vector caches preserve scalar and tuple broadcast results" begin
+    using MutatingFunctions, Test
+
+    struct EagerTuple end
+    Broadcast.broadcasted(::EagerTuple, x::Vector) = Tuple(x)
+
+    for g in (apply!!, apply_fixed!!), n in (0, 1, 2, 4)
+        c = fill(-9.0, n)
+        for x in (2.0, Ref(2.0), fill(2.0), (), (1.0,), (1.0, 2.0))
+            @test g(c, broadcast, +, x, 1.0) === broadcast(+, x, 1.0)
+            @test c == fill(-9.0, n)
+        end
+    end
+
+    for g in (apply!!, apply_fixed!!)
+        c = [10, 20]
+        @test g(view(c, 1:1), broadcast, EagerTuple(), c) === (10, 20)
+        @test g(c, broadcast, +, Ref(c, 2), 1) === 21
+        @test g(c, broadcast, getindex, Ref(c), (2, 1)) === (20, 10)
+        @test c == [10, 20]
+        @test g(c, broadcast, +, (1, 2), [1, 1]) === c && c == [2, 3]
+    end
+end
+
 @testitem "MutatingFunctions broadcast prepares inputs once" begin
     using MutatingFunctions, Test, Random
 
@@ -188,6 +211,15 @@ end
     @test apply!!(Int[], broadcast, +, CountedBroadcastable(data, calls), 10) == [11, 12, 13]
     @test calls[] == 1
     @test data == [1, 2, 3]
+
+    # The prepared input determines the result, even for a custom wrapper.
+    for g in (apply!!, apply_fixed!!)
+        calls[] = 0
+        c = [-1, -1]
+        @test g(c, broadcast, +, CountedBroadcastable((1, 2), calls), 10) === (11, 12)
+        @test calls[] == 1
+        @test c == [-1, -1]
+    end
 
     # Base may optimize a broadcast into an eager range instead of Broadcasted.
     cache = Int[]
