@@ -96,10 +96,56 @@ end
         @test g(c, op, A, B) === c && c ≈ expected
     end
 
+    struct EagerDiagonal end
+    Base.Broadcast.broadcasted(::EagerDiagonal, c::Matrix) = Diagonal(view(c, :, 1))
+
+    @testset "a wrapper hides the destination" for g in (apply!!, apply_fixed!!)
+        # An integer cache also exercises the in-place sortperm path.
+        for f in (copy, collect, reverse, sort, sortperm, cumsum)
+            c = [30, 10, 20, 40]
+            d = Diagonal(c)
+            source = view(d, reverse(diagind(d)))
+            expected = f(source)
+            @test g(c, f, source) === c && c == expected
+        end
+
+        # Use the same input on either side of the product. A diagonal entry
+        # can be read again after writing the first column of the result.
+        for wrap in (LowerTriangular, UpperTriangular, Symmetric, Hermitian,
+                     c -> Diagonal(view(c, :, 1)), c -> view(Symmetric(c), :, :)),
+            left in (true, false)
+            c = copy(M)
+            A, B = left ? (wrap(c), S) : (S, wrap(c))
+            expected = A * B
+            @test g(c, *, A, B) === c && c ≈ expected
+        end
+        c = copy(M)
+        row = view(c, 1, :)
+        expected = Symmetric(c)[1, [2, 1]]
+        @test g(row, getindex, Symmetric(c), 1, [2, 1]) === row && row == expected
+
+        c = copy(M)
+        d = Diagonal(view(c, :, 1))
+        expected = broadcast(+, d, S)
+        @test g(c, broadcast, +, d, S) === c && c == expected
+        c = copy(M)
+        expected = copy(broadcast(EagerDiagonal(), c))
+        @test g(c, broadcast, EagerDiagonal(), c) === c && c == expected
+
+        for op in (\, /)
+            c = copy(M)
+            rhs = Symmetric(view(c, 2:-1:1, :))
+            A, B = op === (\) ? (lu(S), rhs) : (rhs, lu(S))
+            expected = op(A, B)
+            @test g(c, op, A, B) === c && c ≈ expected
+        end
+    end
+
     bytes(g::G, c, f::F, args::Vararg{Any,N}) where {G,F,N} = @allocated g(c, f, args...)
     for g in (apply!!, apply_fixed!!)
         c = [1.0, 0.5]
-        for args in ((*, 2.0, c), (*, c, 0.5), (cumsum, c), (cumprod, c), (accumulate, max, c), (*, S, x()))
+        for args in ((*, 2.0, c), (*, c, 0.5), (cumsum, c), (cumprod, c), (accumulate, max, c),
+                     (*, S, x()), (*, Diagonal(view(S, :, 1)), x()), (*, Symmetric(S), x()))
             bytes(g, c, args...)
             @test bytes(g, c, args...) == 0
         end

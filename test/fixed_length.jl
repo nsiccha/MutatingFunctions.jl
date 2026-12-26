@@ -48,21 +48,22 @@
         end
     end
 
-    @testset "every registered vector form is in the list above" begin
-        listed = Set(typeof(first(call(1))) for (_, call) in [calls; random])
-        registered = Set{Any}()
+    @testset "every fixed vector method is exercised" begin
+        # Compare actual dispatch, so each gather signature counts separately.
+        # The unregistered call exercises the generic forwarding method.
+        fixed = MutatingFunctions._Fixed(Float64[])
+        listed = Set(which(apply!!, Base.typesof(fixed, call(1)...)) for (_, call) in [calls; random])
+        registered = methods(apply!!, Tuple{typeof(fixed),Any,Vararg{Any}})
+        @test listed == Set(m for m in registered if m.module === MutatingFunctions)
+
+        # General vector forms must accept the marker too. Products and solves
+        # take pre-sized vector or matrix destinations and have their own policy.
         for m in methods(apply!!)
             m.module === MutatingFunctions || continue
-            ps = Base.unwrap_unionall(m.sig).parameters
-            ps[3] isa TypeVar && continue                      # a forwarding method
-            # Dense arithmetic and `permutedims` never resize; products and solves are below.
-            any(f -> f <: ps[3], (typeof(*), typeof(\), typeof(/), typeof(+), typeof(-), typeof(permutedims))) && continue
-            typeof(copy) <: ps[3] && ps[2] <: Array && continue        # `copy` of other ranks: never resizes
-            @test MutatingFunctions._Fixed{Vector{Float64}} <: ps[2]
-            push!(registered, ps[3])
+            dest = Base.unwrap_unionall(m.sig).parameters[2]
+            AbstractVector <: dest && dest !== AbstractVecOrMat || continue
+            @test m in listed
         end
-        @test length(registered) >= 15
-        @test issubset(registered, listed)
     end
 
     @testset "keywords, scalars, other caches" begin

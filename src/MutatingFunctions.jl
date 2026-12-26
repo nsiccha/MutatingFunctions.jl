@@ -157,15 +157,17 @@ _mark_fixed(cache) = cache <: AbstractVector ? :(_Fixed(cache)) : :cache
 
 # Copy a sized source into a vector destination. Callers decide which source
 # shapes and iterator traits can use this path; the copy itself is shared.
-# `copyto!` handles a source that overlaps the destination. Growing before the
-# copy and shrinking after it never cuts such a source short. Copying the source
-# aside instead makes Enzyme's reverse pass allocate, even when nothing overlaps.
-_copyto_resized!(fixed::_Fixed, source) = copyto!(_resize!(fixed, length(source)), source)
+# Leave the overlap that Base sees to `copyto!`. Growing before the copy and
+# shrinking after it never cuts such a source short. Copying every possible
+# alias aside makes Enzyme's reverse pass allocate even when nothing overlaps.
 function _copyto_resized!(cache, source)
     n = length(source)
-    length(cache) < n && resize!(cache, n)
-    copyto!(cache, source)
-    _resize!(cache, n)
+    dest = _destination(cache, n)
+    src = _protect_hidden_alias(dest, source)
+    cache isa _Fixed && return copyto!(dest, src)
+    length(dest) < n && resize!(dest, n)
+    copyto!(dest, src)
+    _resize!(dest, n)
 end
 
 # A registered form that computes its result first resizes like any other.
@@ -255,8 +257,8 @@ end
 # Copy between arrays of equal length that share no memory, one element at a
 # time. With `copyto!` from a view, Enzyme's reverse pass allocates on every call
 # on Julia 1.12 and 1.13: 240 and 160 bytes per copy in a ReactiveKernels gradient.
-@inline function _copy_elements!(dest::Array, source)
-    for i in 1:length(source)
+@inline function _copy_elements!(dest::Array, source, indices=1:length(source))
+    for i in indices
         @inbounds dest[i] = source[i]
     end
     dest
@@ -272,11 +274,29 @@ apply!!(cache::_VectorCache, ::typeof(fill), v, n::Integer) =
 apply!!(cache::_VectorCache, ::typeof(map), f::F, cs::Vararg{Any,N}) where {F,N} =
     _map!(cache, f, cs...)
 
+# Some wrappers do not expose their storage to Base.mightalias (e.g. Diagonal
+# on Julia 1.12, triangular matrices on 1.10). Check each layer, keeping Base's
+# checks for index arrays and its more precise answer for sibling views.
+@inline _mightalias(cache, a) = Base.mightalias(cache, a)
+@inline _mightalias(cache, F::LU) = _mightalias(cache, F.factors)
+@inline _mightalias(cache::AbstractArray, a::AbstractArray) =
+    Base.mightalias(cache, a) || _parents_mightalias(cache, a)
+@inline function _parents_mightalias(cache, a)
+    c, p = parent(cache), parent(a)
+    c === cache && p === a && return false
+    cache isa SubArray && a isa SubArray && c === p && return false
+    _mightalias(c, p)
+end
+
+# Snapshot only the shared storage that Base's own copy routines miss.
+@inline _protect_hidden_alias(cache, a) =
+    a isa AbstractArray && _parents_mightalias(cache, a) && !Base.mightalias(cache, a) ? copy(a) : a
+
 # A pointwise read of the same, unchanged array is safe. Other views may
 # shift the read order or refer to the same storage more than once.
 @inline _unsafe_overlap(cache, a, n) =
     !(cache === a && cache isa Union{StridedArray,BitArray} && length(cache) == n) &&
-    Base.mightalias(cache, a)
+    _mightalias(cache, a)
 
 # For a form that reads element `i` of its inputs no later than it writes element
 # `i`: the array to write its `n` elements to, and whether writing (or resizing)
@@ -284,7 +304,7 @@ apply!!(cache::_VectorCache, ::typeof(map), f::F, cs::Vararg{Any,N}) where {F,N}
 # form has to compute the ordinary result before it stores it.
 @inline function _prepare_destination!(cache, n, inputs::Vararg{Any,N}) where {N}
     dest = _destination(cache, n)
-    any(a -> _unsafe_overlap(dest, a, n), inputs) && return dest, true
+    (@inline any(a -> _unsafe_overlap(dest, a, n), inputs)) && return dest, true
     _resize!(dest, n), false
 end
 
@@ -316,7 +336,7 @@ apply!!(cache::_VectorCache, ::typeof(reverse), A::AbstractVector) =
 function apply!!(cache::_VectorCache, ::typeof(sortperm), A::AbstractVector; kwargs...)
     dest = _destination(cache, length(A))
     if !(eltype(dest) <: Integer) || (A isa Vector{<:Integer} && isempty(kwargs)) ||
-       Base.has_offset_axes(dest, A) || Base.mightalias(dest, A)
+       Base.has_offset_axes(dest, A) || _mightalias(dest, A)
         return _store_resized!(dest, sortperm(A; kwargs...))
     end
     sortperm!(_resize!(dest, length(A)), A; alg=_sortperm_alg(values(kwargs)), kwargs...)
@@ -362,11 +382,7 @@ const _ArrayOrView{T,N} = Union{Array{T,N},SubArray{T,N,<:Array},
     eltype(A) === T && axes(cache) == axes(A) && !Base.mightalias(cache, A) || return copy(A)
     # `copyto!` also takes an array whose entries are not all defined, but from a
     # view it is several times slower than this loop.
-    A isa Array && return copyto!(cache, A)
-    for i in eachindex(cache, A)
-        @inbounds cache[i] = A[i]
-    end
-    cache
+    A isa Array ? copyto!(cache, A) : _copy_elements!(cache, A, eachindex(cache, A))
 end
 @inline apply!!(cache::Vector, ::typeof(copy), A::_ArrayOrView{<:Any,1}) = _copy_vector!(cache, A)
 
@@ -376,9 +392,10 @@ end
 @inline apply!!(cache::Union{AbstractArray,_Fixed}, ::typeof(broadcast), f::F, args::Vararg{Any,N}) where {F,N} =
     _broadcast!(cache, Broadcast.broadcasted(f, args...))
 function _broadcast!(cache, bc)
-    axes(cache) == axes(bc) || return Broadcast.materialize(bc)
-    Broadcast.materialize!(cache, bc)
-    cache
+    # A scalar and a zero-dimensional array both have empty axes.
+    ndims(cache) > 0 && axes(cache) == axes(bc) || return Broadcast.materialize(bc)
+    n = length(cache)
+    _broadcast_into!(cache, bc, n, _unsafe_overlap(cache, bc, n))
 end
 # A tuple has one axis too. Only an array broadcast with one axis or an
 # eager vector result (such as a range) can use a vector destination.
@@ -391,21 +408,26 @@ function _broadcast!(cache::_VectorCache,
     # Base protects reads during materialize!, too late if resizing changed
     # the inputs. Evaluate the prepared expression first in that case.
     dest, overlap = _prepare_destination!(cache, n, bc)
+    _broadcast_into!(dest, bc, n, overlap)
+end
+@inline function _broadcast_into!(dest, bc, n, overlap)
     if overlap
         # An eager broadcast can already be a view into the cache.
-        result = Base.unalias(dest, Broadcast.materialize(bc))
+        result = Base.unalias(dest, _protect_hidden_alias(dest, Broadcast.materialize(bc)))
         Broadcast.materialize!(_resize!(dest, n), result)
     else
         Broadcast.materialize!(dest, bc)
     end
     dest
 end
+# Inline the tuple walk so mixed operands in a fused broadcast need not
+# be boxed on Julia 1.10.
 @inline _unsafe_overlap(cache, bc::Broadcast.Broadcasted, n) =
-    any(a -> _unsafe_overlap(cache, a, n), bc.args)
+    @inline any(a -> _unsafe_overlap(cache, a, n), bc.args)
 # Ref(c, i) reads one element repeatedly. Ref(c) exposes the whole vector
 # to the scalar function, which can read its elements in any order.
-@inline _unsafe_overlap(cache, a::Base.RefArray, n) = Base.mightalias(cache, a.x)
-@inline _unsafe_overlap(cache, a::Base.RefValue, n) = isassigned(a) && Base.mightalias(cache, a[])
+@inline _unsafe_overlap(cache, a::Base.RefArray, n) = _mightalias(cache, a.x)
+@inline _unsafe_overlap(cache, a::Base.RefValue, n) = isassigned(a) && _mightalias(cache, a[])
 
 # Linear and row gathers differ only in the scalar index before the selection.
 # Keep the scalar reads: composing a view of a view with the indices allocates
@@ -432,7 +454,7 @@ end
     isempty(rows) || checkbounds(A, Base.to_index(only(rows)), :)
     n = idx isa AbstractVector{Bool} ? count(idx) : length(idx)
     dest = _destination(cache, n)
-    if Base.mightalias(dest, A) || Base.mightalias(dest, idx)
+    if _mightalias(dest, A) || _mightalias(dest, idx)
         return _store_resized!(dest, A[rows..., idx])
     end
     _gather_into!(_resize!(dest, n), A, rows, idx)
@@ -494,7 +516,7 @@ _check_size(cache, dims) =
     n = length(cache)
     overlap = A isa Number || B isa Number ?
         _unsafe_overlap(cache, A, n) || _unsafe_overlap(cache, B, n) :
-        Base.mightalias(cache, A) || Base.mightalias(cache, B)
+        _mightalias(cache, A) || _mightalias(cache, B)
     overlap && return _copy_solution!(cache, A * B)
     mul!(cache, A, B)
     cache
@@ -526,7 +548,8 @@ _rdiv!(cache, A, B) = _copy_solution!(cache, A / B)
 _rdiv!(cache, A::AbstractMatrix, B::_Strided) =
     _needs_lu(B) ? _rdiv!(cache, A, lu(B)) : _copy_solution!(cache, A / B)
 function _rdiv!(cache, A::AbstractMatrix, B::_Solvable)
-    _solves_in(cache, B, size(A, 2), Base.promote_op(/, eltype(A), eltype(B))) ||
+    _solves_in(cache, B, size(A, 2), Base.promote_op(/, eltype(A), eltype(B))) &&
+        !_unsafe_overlap(cache, A, length(cache)) ||
         return _copy_solution!(cache, A / B)
     copyto!(cache, A)
     rdiv!(cache, B)
@@ -542,10 +565,7 @@ _needs_lu(A) = size(A, 1) == size(A, 2) && !istril(A) && !istriu(A)
 # allocating solve: choosing here between `F` and a copy of it would make Enzyme
 # ask for runtime activity.
 @inline _solves_in(cache, F, n, ::Type{T}) where {T} =
-    size(F, 1) == size(F, 2) == n && eltype(cache) === T && !Base.mightalias(cache, _storage(F))
-# Julia 1.10's `mightalias` does not look inside a triangular or diagonal matrix.
-_storage(F::LU) = F.factors
-_storage(F) = parent(F)
+    size(F, 1) == size(F, 2) == n && eltype(cache) === T && !_mightalias(cache, F)
 
 function _copy_solution!(cache, result::AbstractArray)
     _check_size(cache, size(result))

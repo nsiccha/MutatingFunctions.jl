@@ -86,7 +86,8 @@ arrays retain the generic copy fallback, which converts elements to the cache's
 element type.
 
 When `broadcast` returns a scalar or tuple, both `apply!!` and `apply_fixed!!`
-return that result and leave a vector cache untouched. For example,
+return that result and leave the cache untouched, even for a scalar result
+and a zero-dimensional cache. For example,
 `apply!!(c, broadcast, +, (1, 2), 1)` returns `(2, 3)`. Mixing the tuple with
 a vector, as in `apply!!(c, broadcast, +, (1, 2), [1, 1])`, fills `c` with
 `[2, 3]` instead.
@@ -99,9 +100,9 @@ The cache must be writable and separate from any input you want to keep. The
 result is right even if the cache shares memory with an input, which can require
 a temporary result. For example, `apply!!(c, getindex, c, [3, 1])` on
 `c = [10, 20, 30]` reads both original values before shrinking `c` to
-`[30, 10]`. This relies on Julia recognizing the overlap: it does for arrays and
-their views, reshapes and transposes, but not for an array that a function or an
-iterator refers to.
+`[30, 10]`. The overlap check also looks at the storage exposed by `parent`
+when a wrapper such as `Diagonal` hides the overlap from Julia. An array
+captured by a function or an iterator can still escape detection.
 
 `*`, `\` and `/` need a cache of the result's size. `apply!!` throws a
 `DimensionMismatch` for any other array result, before it writes to the cache.

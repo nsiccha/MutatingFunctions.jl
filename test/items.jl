@@ -147,7 +147,7 @@
     end
 end
 
-@testitem "Vector caches preserve scalar and tuple broadcast results" begin
+@testitem "Caches preserve scalar and tuple broadcast results" begin
     using MutatingFunctions, Test
 
     struct EagerTuple end
@@ -162,6 +162,11 @@ end
     end
 
     for g in (apply!!, apply_fixed!!)
+        scalar_cache = fill(-9.0)
+        for x in (2.0, Ref(2.0), fill(2.0))
+            @test g(scalar_cache, broadcast, +, x, 1.0) === broadcast(+, x, 1.0)
+            @test scalar_cache[] == -9.0
+        end
         c = [10, 20]
         @test g(view(c, 1:1), broadcast, EagerTuple(), c) === (10, 20)
         @test g(c, broadcast, +, Ref(c, 2), 1) === 21

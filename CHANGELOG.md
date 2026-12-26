@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.16
+
+- Both cache policies now protect reads through array wrappers that hide
+  shared storage from Julia's alias check. For example, multiplying a
+  `Diagonal` backed by the first column of the cache could use overwritten
+  values for later columns.
+- A scalar broadcast returns the scalar and leaves a zero-dimensional cache
+  unchanged. Previously the call returned the cache instead.
+
 ## 0.1.15
 
 - With a vector cache, `apply!!` and `apply_fixed!!` now return scalar and tuple
