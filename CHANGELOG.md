@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.15
+
+- With a vector cache, `apply!!` and `apply_fixed!!` now return scalar and tuple
+  results of `broadcast` unchanged and leave the cache untouched. Earlier versions
+  converted those results to vectors. If you need a vector, pass a vector input
+  such as `[1, 2]` in place of `(1, 2)`.
+
 ## 0.1.14
 
 - `apply!!(cache, copy, A)` and `apply_fixed!!` copy a matrix, or an array of any

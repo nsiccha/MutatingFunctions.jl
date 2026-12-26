@@ -380,10 +380,14 @@ function _broadcast!(cache, bc)
     Broadcast.materialize!(cache, bc)
     cache
 end
-function _broadcast!(cache::_VectorCache, bc)
+# A tuple has one axis too. Only an array broadcast with one axis or an
+# eager vector result (such as a range) can use a vector destination.
+_broadcast!(::_VectorCache, bc) = Broadcast.materialize(bc)
+function _broadcast!(cache::_VectorCache,
+                     bc::Union{AbstractVector,Broadcast.Broadcasted{<:Broadcast.AbstractArrayStyle}})
     ax = axes(bc)
-    length(ax) > 1 && return Broadcast.materialize(bc)
-    n = isempty(ax) ? 1 : length(first(ax))
+    length(ax) == 1 || return Broadcast.materialize(bc)
+    n = length(first(ax))
     # Base protects reads during materialize!, too late if resizing changed
     # the inputs. Evaluate the prepared expression first in that case.
     dest, overlap = _prepare_destination!(cache, n, bc)
