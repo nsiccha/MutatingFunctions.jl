@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.17
+
+- `apply!!` and `apply_fixed!!` now scale and divide `Symmetric` and `Hermitian`
+  caches in place for `*` and `/` with a scalar or `UniformScaling` (real
+  scalars for `Hermitian`) at zero allocations, writing only the stored
+  triangle when the wrapper, triangle side (`uplo`), element type and backing
+  storage match. Previously `apply!!(buffer, *, 2.0, A)` threw
+  `ArgumentError: Cannot set a non-diagonal index in a symmetric/Hermitian
+  matrix` via `LinearAlgebra.mul!`, and `A / 2.0` allocated a copy and could
+  overwrite a cache with the opposite triangle.
+- Any other `*`, `\` or `/` call whose cache is a `Symmetric` or `Hermitian`
+  matrix (different triangle side, complex scalar on `Hermitian`, non-matching
+  element type or wrapper, matrix product or solve) now returns the ordinary
+  result and leaves the cache untouched instead of throwing.
+- `apply_fixed!!` now reuses matching-size caches for scalar `A / s`, `s \ A`,
+  and `UniformScaling` `*` and `/`.
+
 ## 0.1.16
 
 - Both cache policies now protect reads through array wrappers that hide
