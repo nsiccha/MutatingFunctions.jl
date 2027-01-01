@@ -237,9 +237,11 @@ end
         c = fill(-7.0, dims)
         @test apply!!(c, op, A, B) === c
     end
-    # `apply_fixed!!` fills a cache of the right size for scalar multiples too.
+    # `apply_fixed!!` fills a cache of the right size for scalar multiples and divisions too.
     doubled = zeros(3, 2)
     @test apply_fixed!!(doubled, *, 2.0, R) === doubled && doubled == 2.0 * R
+    @test apply_fixed!!(doubled, /, R, 2.0) === doubled && doubled == R / 2.0
+    @test apply_fixed!!(doubled, \, 2.0, R) === doubled && doubled == 2.0 \ R
     # A scalar result comes back as it is, whatever the cache.
     for g in (apply!!, apply_fixed!!), c in ([-7.0], [-7.0;;], fill(-7.0, 3))
         for (op, A, B) in ((*, v', v), (\, v, v), (*, 2.0, 3.0), (/, 3.0, 2.0))
@@ -321,5 +323,161 @@ end
         expected = f(collect(source))
         @test apply!!(cache, f, source) === cache
         @test cache == expected
+    end
+end
+
+@testitem "Symmetric and Hermitian caches scale and divide in place" begin
+    using MutatingFunctions, Test, LinearAlgebra
+
+    bytes(g::G, c, op::F, a, b) where {G,F} = @allocated g(c, op, a, b)
+    M = [4.0 9.0 1.0; 0.5 3.0 2.0; 0.2 0.7 5.0]
+    MC = [4.0+1.0im 9.0+2.0im 1.0-1.0im; 0.5-2.0im 3.0+3.0im 2.0+0.5im; 0.2+1.0im 0.7-0.5im 5.0-2.0im]
+    p = collect(1.0:16.0)
+
+    # Matching wrapper, triangle, element type and dense/strided backing fill the cache in place.
+    for uplo in (:U, :L), g in (apply!!, apply_fixed!!)
+        for A in (
+            Symmetric(copy(M), uplo),
+            Symmetric(copy(MC), uplo),
+            Symmetric(view(copy(M), 1:2, 1:2), uplo),
+            Symmetric(view(copy(M), [3, 1], [3, 1]), uplo),
+            Symmetric(reshape(view(p, 2:5), 2, 2), uplo),
+            Symmetric(reshape(view(p, 1:2:8), 2, 2), uplo),
+            Symmetric(copy(M)', uplo),
+            Symmetric(transpose(copy(M)), uplo),
+            Symmetric(zeros(0, 0), uplo),
+            Symmetric(fill(3.0, 1, 1), uplo),
+            Hermitian(copy(M), uplo),
+            Hermitian(copy(MC), uplo),
+            Hermitian(view(copy(MC), 1:2, 1:2), uplo),
+            Hermitian(copy(MC)', uplo),
+            Hermitian(zeros(ComplexF64, 0, 0), uplo),
+            Hermitian(fill(3.0 + 1.0im, 1, 1), uplo),
+        )
+            scalars = A isa Symmetric ? (2.0, 2, 2.0 * I, 1.0 + 2.0im, (1.0 + 2.0im) * I) : (2.0, 2, 2.0 * I)
+            for s in scalars, (op, args) in ((*, (s, A)), (*, (A, s)), (/, (A, s)))
+                expected = op(args...)
+                buf = deepcopy(expected)
+                fill!(parent(buf), -777.0)
+                got = @inferred g(buf, op, args...)
+                @test got === buf && got == expected && typeof(got) === typeof(expected) && got.uplo == expected.uplo
+                bytes(g, buf, op, args...)
+                @test bytes(g, buf, op, args...) == 0
+            end
+        end
+    end
+
+    # The unreferenced triangle is never read or overwritten, and Hermitian diagonals use only the real part.
+    B_undef = Matrix{BigFloat}(undef, 2, 2)
+    B_undef[1, 1], B_undef[1, 2], B_undef[2, 2] = BigFloat(4), BigFloat(9), BigFloat(3)
+    B_buf = Matrix{BigFloat}(undef, 2, 2)
+    S_undef_buf = Symmetric(B_buf, :U)
+    @test apply!!(S_undef_buf, *, 2.0, Symmetric(B_undef, :U)) === S_undef_buf
+    @test S_undef_buf == [BigFloat(8) BigFloat(18); BigFloat(18) BigFloat(6)]
+    @test !isassigned(B_buf, 2, 1)
+
+    H_inf = Hermitian([4.0 + Inf * im 1.0 + 2.0im; 99.0 + NaN * im 3.0 + NaN * im], :U)
+    for s in (2.0, -2.0, 0.0, -0.0, Inf, -Inf, NaN), (op, args) in ((*, (s, H_inf)), (*, (H_inf, s)), (/, (H_inf, s)))
+        expected = op(args...)
+        buf = Hermitian(fill(-9.0 + 5.0im, 2, 2), :U)
+        got = apply!!(buf, op, args...)
+        @test got === buf && isequal(got, expected) && isequal(parent(buf)[2, 1], -9.0 + 5.0im)
+    end
+
+    # Self-aliasing scales in place with zero allocations; shifted or transposed overlaps stay accurate.
+    for uplo in (:U, :L), g in (apply!!, apply_fixed!!)
+        S = Symmetric(copy(M), uplo)
+        bytes(g, S, *, 2.0, S)
+        S = Symmetric(copy(M), uplo)
+        expected = 2.0 * S
+        @test bytes(g, S, *, 2.0, S) == 0 && S == expected
+
+        H = Hermitian(copy(MC), uplo)
+        bytes(g, H, /, H, 2.0)
+        H = Hermitian(copy(MC), uplo)
+        expectedH = H / 2.0
+        @test bytes(g, H, /, H, 2.0) == 0 && H == expectedH
+
+        M4 = reshape(collect(1.0:16.0), 4, 4)
+        c_ov = Symmetric(view(M4, 1:2, 1:2), uplo)
+        a_ov = Symmetric(view(M4, 2:3, 2:3), uplo)
+        expected_ov = 2.0 * a_ov
+        @test g(c_ov, *, 2.0, a_ov) === c_ov && c_ov == expected_ov
+
+        M4 = reshape(collect(1.0:16.0), 4, 4)
+        c_ov = Symmetric(view(M4, 1:2, 1:2), uplo)
+        a_ov = Symmetric(view(M4, 2:3, 2:3), uplo)
+        expected_ov = a_ov / 2.0
+        @test g(c_ov, /, a_ov, 2.0) === c_ov && c_ov == expected_ov
+
+        M_tr = copy(M)
+        c_tr = Symmetric(M_tr, uplo)
+        a_tr = Symmetric(M_tr', uplo)
+        expected_tr = 2.0 * a_tr
+        @test g(c_tr, *, 2.0, a_tr) === c_tr && c_tr == expected_tr
+    end
+
+    # Incompatible caches return the ordinary result and leave the cache untouched.
+    SU = Symmetric(copy(M), :U)
+    HU = Hermitian(copy(MC), :U)
+    for g in (apply!!, apply_fixed!!)
+        # Opposite triangle
+        SL_buf = Symmetric(fill(-9.0, 3, 3), :L)
+        for (op, args) in ((*, (2.0, SU)), (*, (SU, 2.0)), (/, (SU, 2.0)), (*, (2.0 * I, SU)), (/, (SU, 2.0 * I)))
+            expected = op(args...)
+            got = g(SL_buf, op, args...)
+            @test got !== SL_buf && got == expected && got.uplo == 'U' && parent(SL_buf) == fill(-9.0, 3, 3)
+        end
+        HL_buf = Hermitian(fill(-9.0 + 0im, 3, 3), :L)
+        for (op, args) in ((*, (2.0, HU)), (*, (HU, 2.0)), (/, (HU, 2.0)))
+            expected = op(args...)
+            got = g(HL_buf, op, args...)
+            @test got !== HL_buf && got == expected && got.uplo == 'U' && parent(HL_buf) == fill(-9.0 + 0im, 3, 3)
+        end
+
+        # Complex scalar on Hermitian yields a dense Matrix
+        HU_buf = Hermitian(fill(-9.0 + 0im, 3, 3), :U)
+        for (op, args) in ((*, (1.0 + 2.0im, HU)), (*, (HU, 1.0 + 2.0im)), (/, (HU, 1.0 + 2.0im)),
+                           (*, ((1.0 + 2.0im) * I, HU)), (/, (HU, (1.0 + 2.0im) * I)))
+            expected = op(args...)
+            got = g(HU_buf, op, args...)
+            @test got isa Matrix{ComplexF64} && got == expected && parent(HU_buf) == fill(-9.0 + 0im, 3, 3)
+        end
+
+        # Non-matching wrappers, matrix products, solves and element types
+        S_buf = Symmetric(fill(-9.0, 3, 3), :U)
+        for (op, args) in ((*, (copy(M), copy(M))), (*, (SU, SU)), (*, (2.0, copy(M))), (*, (2.0, HU)),
+                           (\, (copy(M), copy(M))), (/, (copy(M), copy(M))), (\, (Diagonal(ones(3)), copy(M))),
+                           (/, (copy(M), Diagonal(ones(3)))), (\, (2.0, SU)))
+            expected = op(args...)
+            got = g(S_buf, op, args...)
+            @test got == expected && typeof(got) === typeof(expected) && parent(S_buf) == fill(-9.0, 3, 3)
+        end
+        S32 = Symmetric(fill(-9.0f0, 3, 3), :U)
+        got32 = g(S32, *, 2.0, SU)
+        @test got32 isa Symmetric{Float64} && got32 == 2.0 * SU && parent(S32) == fill(-9.0f0, 3, 3)
+        got_c = g(S_buf, *, 1.0 + 2.0im, SU)
+        @test got_c isa Symmetric{ComplexF64} && got_c == (1.0 + 2.0im) * SU && parent(S_buf) == fill(-9.0, 3, 3)
+
+        # Structured parent preserves Base semantics (Inf * 0.0 stays 0.0 off-diagonal for Diagonal)
+        SD = Symmetric(Diagonal([1.0, 2.0]), :U)
+        for buf in (Symmetric(fill(-9.0, 2, 2), :U), Symmetric(Diagonal([-9.0, -9.0]), :U))
+            before = deepcopy(buf)
+            got = g(buf, *, Inf, SD)
+            @test isequal(got, Inf * SD) && typeof(got) === typeof(Inf * SD) && parent(buf) == parent(before)
+        end
+
+        # Division by zero UniformScaling keeps SingularException
+        @test_throws SingularException g(S_buf, /, SU, 0.0 * I)
+        @test parent(S_buf) == fill(-9.0, 3, 3)
+    end
+
+    # Wrong size: `apply!!` throws DimensionMismatch; `apply_fixed!!` returns the ordinary result.
+    S2 = Symmetric(fill(-9.0, 2, 2), :U)
+    for (op, args) in ((*, (2.0, SU)), (*, (SU, 2.0)), (/, (SU, 2.0)), (*, (2.0 * I, SU)), (/, (SU, 2.0 * I)))
+        @test_throws DimensionMismatch apply!!(S2, op, args...)
+        @test parent(S2) == fill(-9.0, 2, 2)
+        got = apply_fixed!!(S2, op, args...)
+        @test got == op(args...) && got.uplo == 'U' && parent(S2) == fill(-9.0, 2, 2)
     end
 end

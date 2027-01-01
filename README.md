@@ -41,9 +41,9 @@ resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
 | `+` with `λ * I` | copy + add to the diagonal      | LinearAlgebra; a square `Matrix` plus a `UniformScaling` |
 | `permutedims`    | elementwise copy                | a `Matrix`, or a contiguous `Vector` view reshaped to one |
 | `getindex`       | elementwise gather              | `A[idx]` and `A[i, idx]`; integer or `Bool` mask; scalar reads, so a `SubArray`/`ReshapedArray` source is Enzyme-safe |
-| `*`              | `mul!`                          | LinearAlgebra; array result requires pre-sized `cache` |
+| `*`              | `mul!`, or stored-triangle scale | LinearAlgebra; array result requires pre-sized `cache`. `Symmetric`/`Hermitian` caches scale their stored triangle for scalar or `UniformScaling` products |
 | `\`              | `ldiv!`                         | LinearAlgebra; solves in the cache with a triangular or diagonal matrix, an `LU`, or `lu(A)` of a dense square matrix ([below](#solves)); array result requires pre-sized `cache` |
-| `/`              | copy + `rdiv!`                  | like `\`, for a matrix divided by one of these  |
+| `/`              | copy + `rdiv!`, or stored-triangle scale | like `\`, for a matrix divided by one of these; `Symmetric`/`Hermitian` caches divide their stored triangle in place by a scalar or `UniformScaling` |
 | `rand`           | `rand!`                         | Random                                         |
 | `randn`          | `randn!`                        | Random                                         |
 | `quantile`       | `quantile!` on a private copy   | Statistics; preserves `v`, allocating sorting workspace while reusing the output cache |
@@ -106,6 +106,12 @@ captured by a function or an iterator can still escape detection.
 
 `*`, `\` and `/` need a cache of the result's size. `apply!!` throws a
 `DimensionMismatch` for any other array result, before it writes to the cache.
+For a `Symmetric` or `Hermitian` cache, scalar (and `UniformScaling`) `*` and
+`/` write only the stored triangle of a matching dense or strided backing
+matrix when the wrapper, triangle side (`uplo`), and concrete inferred element
+type match (with real scalars for `Hermitian`). Any other `*`, `\` or `/` call
+into a `Symmetric` or `Hermitian` cache returns the ordinary result and leaves
+the cache untouched.
 
 ## Solves
 
