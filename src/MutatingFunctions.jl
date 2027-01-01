@@ -1,8 +1,10 @@
 module MutatingFunctions
 
-import LinearAlgebra: AbstractVecOrMat, Adjoint, Diagonal, Hermitian, LU, LowerTriangular,
-    Symmetric, Transpose, UniformScaling, UnitLowerTriangular, UnitUpperTriangular,
-    UpperTriangular, istril, istriu, ldiv!, lu, mul!, rdiv!
+import LinearAlgebra
+import LinearAlgebra: AbstractVecOrMat, Adjoint, Bidiagonal, Diagonal, Hermitian, LU,
+    LowerTriangular, SymTridiagonal, Symmetric, Transpose, Tridiagonal, UniformScaling,
+    UnitLowerTriangular, UnitUpperTriangular, UpperHessenberg, UpperTriangular, istril,
+    istriu, ldiv!, lu, mul!, rdiv!
 import Random: rand, randn, rand!, randn!
 import Statistics
 
@@ -394,7 +396,8 @@ end
     _broadcast!(cache, Broadcast.broadcasted(f, args...))
 function _broadcast!(cache, bc)
     # A scalar and a zero-dimensional array both have empty axes.
-    ndims(cache) > 0 && axes(cache) == axes(bc) || return Broadcast.materialize(bc)
+    ndims(cache) > 0 && axes(cache) == axes(bc) && _holds(cache, bc) ||
+        return Broadcast.materialize(bc)
     n = length(cache)
     _broadcast_into!(cache, bc, n, _unsafe_overlap(cache, bc, n))
 end
@@ -489,6 +492,7 @@ apply_fixed!!(cache::AbstractVecOrMat, op::Union{typeof(*),typeof(\),typeof(/)},
     dims = _result_size(op, A, B)
     dims === () && return op(A, B)
     dims === nothing || _check_size(cache, dims)
+    _holds(cache, op, A, B) || return op(A, B)
     form!(cache, A, B)
 end
 
@@ -665,6 +669,69 @@ _rdiv!(cache::Symmetric, A::Symmetric, J::UniformScaling) =
     iszero(J.λ) ? A / J : _scale_herm_sym!(cache, /, J.λ, A, Val(false))
 _rdiv!(cache::Hermitian, A::Hermitian, J::UniformScaling{<:Real}) =
     iszero(J.λ) ? A / J : _scale_herm_sym!(cache, /, J.λ, A, Val(false))
+
+# A structured matrix stores only some of its elements, so it can hold a result only
+# if Julia returns that result in the same wrapper, and a `Bidiagonal` only if it is
+# on the same side. For any other result the caller makes the ordinary call and
+# leaves the cache as it was. `Symmetric` and `Hermitian` have their own forms above,
+# and no broadcast returns them.
+const _Triangular = Union{UpperTriangular,UnitUpperTriangular,LowerTriangular,UnitLowerTriangular}
+const _Structured = Union{Diagonal,Bidiagonal,Tridiagonal,SymTridiagonal,_Triangular,UpperHessenberg}
+for W in (:Diagonal, :Bidiagonal, :Tridiagonal, :SymTridiagonal, :UpperTriangular,
+          :UnitUpperTriangular, :LowerTriangular, :UnitLowerTriangular, :UpperHessenberg)
+    @eval _wrapper(::$W) = $W
+end
+
+_holds(cache, args...) = true
+_holds(::_HermOrSym, bc) = false
+@inline function _holds(cache::_Structured, op::F, A, B) where {F}
+    R = Base.promote_op(op, typeof(A), typeof(B))
+    _may_return(R, cache) && _full_storage(cache) || return false
+    side = _side((A, B))
+    R <: _wrapper(cache) && return !(cache isa Bidiagonal) || side == cache.uplo
+    # Julia chooses between wrappers at run time. For a product, or a solve that can
+    # use the cache, the sides of the `Bidiagonal` operands decide. Otherwise the
+    # values do, and only the ordinary call can tell.
+    side == _triangle(cache) && (op === (*) || (op === (\) ? A : B) isa _Solvable)
+end
+@inline function _holds(cache::_Structured, bc::Broadcast.Broadcasted)
+    R = Base.promote_op(Broadcast.materialize, typeof(bc))
+    # `isvalidstructbc` is Julia's own test, made on the values, of whether a
+    # broadcast leaves everything outside the stored elements zero.
+    _may_return(R, cache) && _full_storage(cache) &&
+        LinearAlgebra.isvalidstructbc(cache, bc) || return false
+    side = _side(bc)
+    cache isa Bidiagonal && return side == cache.uplo && !isempty(cache)
+    # `Bidiagonal`s on different sides give a `Tridiagonal`, on the same side they do not.
+    side == 'X' || typeintersect(R, Bidiagonal) === Union{}
+end
+_holds(::_Structured, bc) = false   # an eager broadcast result, such as a range
+
+# Whether a call inferred to return `R` can return the cache's wrapper, and if so
+# always with the cache's element type.
+@inline function _may_return(::Type{R}, cache) where {R}
+    W = typeintersect(R, _wrapper(cache))
+    W !== Union{} && W <: _wrapper(cache){eltype(cache)}
+end
+
+# A triangular or Hessenberg matrix can itself wrap a structured one.
+_full_storage(cache) = true
+_full_storage(cache::Union{_Triangular,UpperHessenberg}) = _is_full(parent(cache))
+_is_full(A) = parent(A) === A || _is_full(parent(A))
+_is_full(::Union{_Structured,_HermOrSym}) = false
+
+# The side of all `Bidiagonal` operands: 'U', 'L', 'X' if they differ, ' ' without any.
+_side(x) = ' '
+_side(A::Bidiagonal) = A.uplo
+@inline _side(bc::Broadcast.Broadcasted) = _side(bc.args)
+_side(::Tuple{}) = ' '
+@inline function _side(args::Tuple)
+    a, b = _side(first(args)), _side(Base.tail(args))
+    a == ' ' ? b : b == ' ' || a == b ? a : 'X'
+end
+_triangle(cache) = nothing
+_triangle(::Union{UpperTriangular,UnitUpperTriangular,UpperHessenberg}) = 'U'
+_triangle(::Union{LowerTriangular,UnitLowerTriangular}) = 'L'
 
 _needs_lu(A) = size(A, 1) == size(A, 2) && !istril(A) && !istriu(A)
 

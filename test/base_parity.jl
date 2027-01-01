@@ -481,3 +481,108 @@ end
         @test got == op(args...) && got.uplo == 'U' && parent(S2) == fill(-9.0, 2, 2)
     end
 end
+
+@testitem "Structured caches hold only results with their own structure" begin
+    using MutatingFunctions, Test, LinearAlgebra
+
+    M = [4.0 9.0 1.0; 0.5 3.0 2.0; 0.2 0.7 5.0]
+    d, e = [1.0, 2.0, 3.0], [4.0, 5.0]
+    # The leading `n × n` part of each kind of matrix, in fresh storage.
+    kinds(n) = Any[M[1:n, 1:n], Diagonal(d[1:n]),
+        Bidiagonal(d[1:n], e[1:max(n - 1, 0)], :U), Bidiagonal(d[1:n], e[1:max(n - 1, 0)], :L),
+        Tridiagonal(e[1:max(n - 1, 0)], d[1:n], e[1:max(n - 1, 0)] .+ 1),
+        SymTridiagonal(d[1:n], e[1:max(n - 1, 0)]),
+        UpperTriangular(M[1:n, 1:n]), LowerTriangular(M[1:n, 1:n]),
+        UnitUpperTriangular(M[1:n, 1:n]), UnitLowerTriangular(M[1:n, 1:n]),
+        UpperHessenberg(M[1:n, 1:n]), Symmetric(M[1:n, 1:n], :U), Hermitian(M[1:n, 1:n], :L)]
+    Dg, BU, BL, Tr, ST, Up, Lo, UU, UL, He, Sy, Hm = kinds(3)[2:end]
+
+    describe(x) = (Base.typename(typeof(x)).wrapper, eltype(x),
+                   x isa Union{Bidiagonal,Symmetric,Hermitian} ? x.uplo : ' ')
+    # Solves in the cache may round differently from Julia's own.
+    same(a, b) = axes(a) == axes(b) && all(((x, y),) -> isequal(x, y) || x ≈ y, zip(a, b))
+    # Julia's result in Julia's wrapper, and a cache that is either that result or untouched.
+    function agrees(@nospecialize(g), @nospecialize(cache), @nospecialize(f), @nospecialize(args...))
+        expected, before = f(args...), deepcopy(cache)
+        got = g(cache, f, args...)
+        describe(got) == describe(expected) && same(got, expected) &&
+            (got === cache || isequal(cache, before))
+    end
+
+    # Every cache against a scaled matrix of every structure.
+    for i in 2:13, x in kinds(3)
+        @test agrees(apply!!, kinds(3)[i], *, 2.0, x)
+        @test agrees(apply!!, kinds(3)[i], broadcast, *, 2.0, x)
+    end
+    # Results whose structure depends on both operands, or on the values.
+    calls = Any[(*, 0.0, BU), (*, 0.0, BL), (*, 0.0, Lo), (/, BL, 2.0), (/, Up, 2.0),
+        (*, M, M), (*, Dg, BL), (*, Up, Lo), (*, UU, UU), (*, BU, Up), (*, BL, Up),
+        (\, M, M), (\, Up, BU), (\, Up, BL), (\, Up, Dg), (\, Tr, Tr), (/, UU, Dg), (/, Up, Lo),
+        (broadcast, +, Dg, 1.0), (broadcast, *, Inf, Dg), (broadcast, *, Inf, Up),
+        (broadcast, +, BU, BU), (broadcast, +, BU, BL), (broadcast, +, Up, Lo), (broadcast, abs, UU),
+        (broadcast, +, Dg, [1.0, 2.0, 3.0])]
+    for i in (2, 3, 4, 5, 7, 9, 12), (f, args...) in calls
+        @test agrees(apply!!, kinds(3)[i], f, args...)
+    end
+    # Empty and `1 × 1` matrices have no elements outside their structure.
+    for n in 0:1, i in 2:13, x in kinds(n)[2:end]
+        @test agrees(apply!!, kinds(n)[i], *, 2.0, x)
+        # Julia 1.10 cannot broadcast over an empty `Tridiagonal` at all.
+        n == 0 && x isa Tridiagonal && continue
+        @test agrees(apply!!, kinds(n)[i], broadcast, *, 2.0, x)
+    end
+
+    # A nested broadcast keeps the side only if all its `Bidiagonal`s share it.
+    nested(x, y) = (2.0, Broadcast.broadcasted(+, x, y))
+    for (x, y) in ((BU, BU), (BL, BL), (BU, BL)), i in 3:5
+        @test agrees(apply!!, kinds(3)[i], broadcast, *, nested(x, y)...)
+    end
+
+    # A result with the cache's structure fills the cache.
+    bytes(g::G, c, op::F, a, b) where {G,F} = @allocated g(c, op, a, b)
+    for g in (apply!!, apply_fixed!!)
+        for (x, r) in ((Dg, Dg), (BU, BU), (BL, BL), (Tr, Tr), (ST, ST), (Up, Up), (Lo, Lo),
+                       (UU, Up), (UL, Lo), (He, He)),
+            (op, a, b) in ((*, 2.0, x), (*, x, 2.0), (*, 2.0I, x))
+            cache = deepcopy(r)
+            bytes(g, cache, op, a, b)
+            @test bytes(g, cache, op, a, b) == 0
+            @test (@inferred g(cache, op, a, b)) === cache && cache == op(a, b)
+        end
+        for (op, a, b) in ((*, Up, Up), (*, Lo, Lo), (*, UU, UU), (*, Dg, Dg), (*, He, Up),
+                           (\, Dg, BL), (\, Up, Up), (\, Dg, Dg), (/, BU, Dg), (/, Tr, Dg))
+            cache = op(a, b)
+            bytes(g, cache, op, a, b)
+            @test bytes(g, cache, op, a, b) == 0
+            @test g(cache, op, a, b) === cache && cache ≈ op(a, b)
+        end
+        for x in (Dg, BU, BL, Tr, Up, Lo), (f, args) in ((+, (x, x)), (*, (2.0, x)))
+            cache = deepcopy(x)
+            @test g(cache, broadcast, f, args...) === cache && cache == f.(args...)
+        end
+        # Julia returns these products in the triangular wrapper only for this side.
+        for (c, a, b) in ((Up, BU, Up), (Lo, Lo, BL), (He, He, BU))
+            cache = deepcopy(c)
+            @test g(cache, *, a, b) === cache && cache ≈ a * b
+        end
+        # The cache can be an operand.
+        for x in (Dg, BU, Up, Tr)
+            cache = deepcopy(x)
+            @test g(cache, *, 2.0, cache) === cache && cache == 2.0 * x
+            cache = deepcopy(x)
+            @test g(cache, broadcast, +, cache, x) === cache && cache == x + x
+        end
+
+        # Another element type, or storage that cannot take every element, is no match.
+        @test agrees(g, Diagonal(Float32[1, 2, 3]), *, 2.0, Dg)
+        @test agrees(g, deepcopy(BU), *, 2.0im, BU)
+        @test agrees(g, deepcopy(Dg), broadcast, *, 2.0im, Dg)
+        @test agrees(g, UpperTriangular(Symmetric(copy(M))), *, 2.0, Up)
+        @test agrees(g, UpperTriangular(copy(M)'), *, 2.0, Up)
+    end
+
+    # The size is checked first, as for every other cache.
+    small = Bidiagonal([1.0, 2.0], [3.0], :U)
+    @test_throws DimensionMismatch apply!!(small, *, 2.0, BL)
+    @test agrees(apply_fixed!!, small, *, 2.0, BL)
+end
