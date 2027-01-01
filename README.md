@@ -113,6 +113,14 @@ type match (with real scalars for `Hermitian`). Any other `*`, `\` or `/` call
 into a `Symmetric` or `Hermitian` cache returns the ordinary result and leaves
 the cache untouched.
 
+The other structured matrices (`Diagonal`, `Bidiagonal`, `Tridiagonal`,
+`SymTridiagonal`, triangular and `UpperHessenberg`) follow the same rule for `*`,
+`\`, `/` and `broadcast`. The cache is filled if Julia returns the result in the
+same wrapper with the same element type, and for a `Bidiagonal` on the same side.
+Otherwise you get the ordinary result: `2.0 * L` with an `UpperTriangular` cache
+returns a new `LowerTriangular`. The values can decide too. `2 .* D` fills a
+`Diagonal` cache, while `D .+ 1` and `Inf .* D` return a new `Matrix`.
+
 ## Solves
 
 `\` and `/` are as accurate as Julia's own. A `LowerTriangular`, `UpperTriangular`

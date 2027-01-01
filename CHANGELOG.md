@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.18
+
+- With a `Diagonal`, `Bidiagonal`, `Tridiagonal`, `SymTridiagonal`, triangular or
+  `UpperHessenberg` cache, `*`, `\`, `/` and `broadcast` now fill the cache only if
+  Julia returns the result in the same wrapper, with the same element type and, for
+  a `Bidiagonal`, on the same side. Any other call returns the ordinary result and
+  leaves the cache untouched. Before, most such calls threw an `ArgumentError` or
+  `MethodError`, some returned wrong numbers or a `Bidiagonal` on the wrong side,
+  and a result of another element type was converted to the cache's. Calls that
+  match still fill the cache as before.
+- `broadcast` with a `Symmetric` or `Hermitian` cache returns the ordinary result,
+  which is never one of these wrappers, instead of throwing.
+
 ## 0.1.17
 
 - `apply!!` and `apply_fixed!!` now scale and divide `Symmetric` and `Hermitian`
