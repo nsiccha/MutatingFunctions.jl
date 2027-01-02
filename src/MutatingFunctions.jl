@@ -493,137 +493,99 @@ apply_fixed!!(cache::AbstractVecOrMat, op::Union{typeof(*),typeof(\),typeof(/)},
     dims === () && return op(A, B)
     dims === nothing || _check_size(cache, dims)
     _holds(cache, op, A, B) || return op(A, B)
-    form!(cache, A, B)
+    X = _scaled(op, A, B)
+    X === nothing && return form!(cache, A, B)
+    # Julia throws for a zero `UniformScaling` divisor, but not for the number zero.
+    s = B isa _Scalar ? B : A
+    s isa UniformScaling && op !== (*) && iszero(s) && return _copy_solution!(cache, op(A, B))
+    _scale!(cache, op, _factor(A), _factor(B), X)
 end
+
+# The array that `op` multiplies or divides by a scalar, or `nothing` for any other
+# call. Julia turns a vector times or over a `UniformScaling` into a matrix.
+const _Scalar = Union{Number,UniformScaling}
+_scaled(op, A, B) = nothing
+_scaled(::Union{typeof(*),typeof(\)}, ::_Scalar, B::AbstractArray) = B
+_scaled(::Union{typeof(*),typeof(/)}, A::AbstractArray, ::Number) = A
+_scaled(::Union{typeof(*),typeof(/)}, A::AbstractMatrix, ::UniformScaling) = A
+_factor(x) = x
+_factor(J::UniformScaling) = J.λ
 
 # The size of the ordinary result: `()` for a scalar, and `nothing` for operands
 # without a rule here, whose result may have any size.
-_result_size(op, A, B) = nothing
+_result_size(op, A, B) = (X = _scaled(op, A, B); X === nothing ? nothing : size(X))
 _result_size(::typeof(*), A::AbstractMatrix, B::AbstractVector) = (size(A, 1),)
 _result_size(::typeof(*), A::AbstractVecOrMat, B::AbstractMatrix) = (size(A, 1), size(B, 2))
 _result_size(::typeof(*), ::Union{Adjoint{<:Any,<:AbstractVector},Transpose{<:Any,<:AbstractVector}},
              ::AbstractVector) = ()
-_result_size(::typeof(*), ::Number, B::AbstractArray) = size(B)
-_result_size(::typeof(*), A::AbstractArray, ::Number) = size(A)
-_result_size(::typeof(*), ::UniformScaling, B::AbstractVecOrMat) = size(B)
-_result_size(::typeof(*), A::AbstractMatrix, ::UniformScaling) = size(A)
 _result_size(::typeof(*), ::Number, ::Number) = ()
 _result_size(::typeof(\), A::Union{AbstractMatrix,LU}, B::AbstractVecOrMat) =
     (size(A, 2), Base.tail(size(B))...)
-_result_size(::typeof(\), ::Number, B::AbstractArray) = size(B)
 _result_size(::typeof(/), A::AbstractMatrix, B::Union{AbstractMatrix,LU}) =
     (size(A, 1), size(B, 1))
-_result_size(::typeof(/), A::AbstractArray, ::Number) = size(A)
-_result_size(::typeof(/), A::AbstractMatrix, ::UniformScaling) = size(A)
 
 _check_size(cache, dims) =
     size(cache) == dims || throw(DimensionMismatch("cache size $(size(cache)) does not match result size $dims"))
 
 const _Strided = Union{StridedMatrix,Adjoint{<:Any,<:StridedMatrix},Transpose{<:Any,<:StridedMatrix}}
 const _HermOrSym = Union{Symmetric,Hermitian}
-const _DenseHermParent = Union{_Strided,SubArray{<:Any,2,<:StridedArray},
-    Base.ReshapedArray{<:Any,2,<:Union{StridedArray,SubArray{<:Any,<:Any,<:StridedArray}}}}
+
+# A multiple or quotient by a scalar reads only the element it writes. Julia leaves
+# the elements that a structured matrix does not store at zero, where `Inf * 0` and
+# `0 / 0` are `NaN`: such a result is Julia's own, copied into the cache.
+@inline function _scale!(cache, op::F, a, b, X) where {F}
+    _unsafe_overlap(cache, X, length(cache)) || !_keeps_zeros(op, a, b, X) ?
+        _copy_solution!(cache, op(a, b)) : _scale_into!(cache, op, a, b)
+end
+@inline _scale_into!(cache, ::typeof(*), a, b) = (mul!(cache, a, b); cache)
+@inline _scale_into!(cache, op::F, a, b) where {F} = (Base.broadcast!(op, cache, a, b); cache)
+
+_keeps_zeros(op, a, b, ::StridedArray) = true
+@inline function _keeps_zeros(op::F, a, b, X) where {F}
+    eltype(X) <: Number || return false
+    z = zero(eltype(X))
+    iszero(a isa Number ? op(a, z) : op(z, b))
+end
+
+# `Symmetric` and `Hermitian` reject writes off the diagonal, so `mul!` and
+# `broadcast!` cannot fill them. Write the triangle they store, and read only that of
+# the operand.
+@inline function _scale!(cache::_HermOrSym, op::F, a, b, X) where {F}
+    dest = parent(cache)
+    if _unsafe_overlap(dest, parent(X), length(dest))
+        a, b = copy(a), copy(b)
+    end
+    # Two calls, so that the loop is compiled for each triangle: with one range chosen
+    # at run time it took up to 40% longer.
+    cache.uplo == 'U' ? _scale_triangle!(j -> 1:j-1, dest, op, a, b) :
+                        _scale_triangle!(j -> j+1:size(dest, 1), dest, op, a, b)
+    cache
+end
+@inline function _scale_triangle!(rows::R, dest, op::F, a, b) where {R,F}
+    for j in axes(dest, 2)
+        @inbounds dest[j, j] = op(_diagonal(a, j), _diagonal(b, j))
+        @inbounds for i in rows(j)
+            dest[i, j] = op(_stored(a, i, j), _stored(b, i, j))
+        end
+    end
+end
+_stored(s::Number, i, j) = s
+Base.@propagate_inbounds _stored(X, i, j) = parent(X)[i, j]
+_diagonal(s::Number, j) = s
+Base.@propagate_inbounds _diagonal(X::Symmetric, j) = parent(X)[j, j]
+# Julia ignores an imaginary part stored here.
+Base.@propagate_inbounds _diagonal(X::Hermitian, j) = real(parent(X)[j, j])
 
 # A product reads its operands again after writing part of the result, so an
 # operand that shares memory with the cache gives wrong numbers or an error from
-# BLAS. A scalar multiple reads only the element it writes.
+# BLAS.
 @inline function _mul!(cache, A, B)
-    n = length(cache)
-    overlap = A isa Number || B isa Number ?
-        _unsafe_overlap(cache, A, n) || _unsafe_overlap(cache, B, n) :
-        _mightalias(cache, A) || _mightalias(cache, B)
-    overlap && return _copy_solution!(cache, A * B)
+    (_mightalias(cache, A) || _mightalias(cache, B)) && return _copy_solution!(cache, A * B)
     mul!(cache, A, B)
     cache
 end
-
-# `Symmetric` and `Hermitian` forbid off-diagonal `setindex!`, so `LinearAlgebra.mul!`
-# throws on them. Scale the stored triangle of their backing matrix when the wrapper,
-# triangle side, element type and storage match; otherwise return the ordinary result
-# and leave the cache untouched.
-_mul!(cache::_HermOrSym, A, B) = A * B
-_mul!(cache::Symmetric, s::Number, A::Symmetric) = _scale_herm_sym!(cache, *, s, A, Val(true))
-_mul!(cache::Symmetric, A::Symmetric, s::Number) = _scale_herm_sym!(cache, *, s, A, Val(false))
-_mul!(cache::Hermitian, s::Real, A::Hermitian) = _scale_herm_sym!(cache, *, s, A, Val(true))
-_mul!(cache::Hermitian, A::Hermitian, s::Real) = _scale_herm_sym!(cache, *, s, A, Val(false))
-_mul!(cache::Symmetric, J::UniformScaling, A::Symmetric) = _scale_herm_sym!(cache, *, J.λ, A, Val(true))
-_mul!(cache::Symmetric, A::Symmetric, J::UniformScaling) = _scale_herm_sym!(cache, *, J.λ, A, Val(false))
-_mul!(cache::Hermitian, J::UniformScaling{<:Real}, A::Hermitian) = _scale_herm_sym!(cache, *, J.λ, A, Val(true))
-_mul!(cache::Hermitian, A::Hermitian, J::UniformScaling{<:Real}) = _scale_herm_sym!(cache, *, J.λ, A, Val(false))
-
-@inline _scale_entry(::typeof(*), s, x, ::Val{true}) = s * x
-@inline _scale_entry(::typeof(*), s, x, ::Val{false}) = x * s
-@inline _scale_entry(::typeof(/), s, x, ::Val{false}) = x / s
-
-@inline _scale_result_eltype(::typeof(*), ::Type{S}, ::Type{E}, ::Val{true}) where {S,E} =
-    Base.promote_op(*, S, E)
-@inline _scale_result_eltype(::typeof(*), ::Type{S}, ::Type{E}, ::Val{false}) where {S,E} =
-    Base.promote_op(*, E, S)
-@inline _scale_result_eltype(::typeof(/), ::Type{S}, ::Type{E}, ::Val{false}) where {S,E} =
-    Base.promote_op(/, E, S)
-
-@inline _scale_fallback(op::F, s, A, ::Val{true}) where {F} = op(s, A)
-@inline _scale_fallback(op::F, s, A, ::Val{false}) where {F} = op(A, s)
-
-@inline function _scale_herm_sym!(cache::_HermOrSym, op::F, s::S, A::_HermOrSym,
-                                  left::Val) where {F,S<:Number}
-    pc, pa = parent(cache), parent(A)
-    T = eltype(pc)
-    if cache.uplo != A.uplo || !(pc isa StridedMatrix) || !(pa isa _DenseHermParent) ||
-       !(T <: Number) || !isconcretetype(T) ||
-       _scale_result_eltype(op, S, eltype(A), left) !== T ||
-       axes(pc) != axes(pa) || Base.has_offset_axes(pc, pa)
-        return _scale_fallback(op, s, A, left)
-    end
-    if _unsafe_overlap(pc, pa, length(pc))
-        return _copy_herm_sym_triangle!(cache, _scale_fallback(op, s, A, left))
-    end
-    _scale_triangle!(pc, pa, cache.uplo, cache isa Hermitian, op, s, left)
-    cache
-end
-
-@inline function _scale_triangle!(pc, pa, uplo::Char, isherm::Bool, op::F, s, left::Val) where {F}
-    n = size(pc, 1)
-    if uplo == 'U'
-        for j in 1:n
-            @inbounds for i in 1:(j - 1)
-                pc[i, j] = _scale_entry(op, s, pa[i, j], left)
-            end
-            @inbounds pc[j, j] = _scale_entry(op, s, isherm ? real(pa[j, j]) : pa[j, j], left)
-        end
-    else
-        for j in 1:n
-            @inbounds pc[j, j] = _scale_entry(op, s, isherm ? real(pa[j, j]) : pa[j, j], left)
-            @inbounds for i in (j + 1):n
-                pc[i, j] = _scale_entry(op, s, pa[i, j], left)
-            end
-        end
-    end
-    pc
-end
-
-@inline function _copy_herm_sym_triangle!(cache::_HermOrSym, result::_HermOrSym)
-    pc, pr = parent(cache), parent(result)
-    isherm = cache isa Hermitian
-    n = size(pc, 1)
-    if cache.uplo == 'U'
-        for j in 1:n
-            @inbounds for i in 1:(j - 1)
-                pc[i, j] = pr[i, j]
-            end
-            @inbounds pc[j, j] = isherm ? real(pr[j, j]) : pr[j, j]
-        end
-    else
-        for j in 1:n
-            @inbounds pc[j, j] = isherm ? real(pr[j, j]) : pr[j, j]
-            @inbounds for i in (j + 1):n
-                pc[i, j] = pr[i, j]
-            end
-        end
-    end
-    cache
-end
-@inline _copy_herm_sym_triangle!(_, result) = result
+# A vector or another scaling times `λI`, for which there is no `mul!`.
+_mul!(cache, A, J::UniformScaling) = _copy_solution!(cache, A * J)
 
 # A solve takes the steps of Julia's `\` and `/`, so it is as accurate. What Julia
 # solves in its result's own storage is solved in the cache: an `LU`, and a
@@ -645,9 +607,6 @@ function _ldiv!(cache, A::_Solvable, B::AbstractVecOrMat)
     ldiv!(cache, A, B)
     cache
 end
-_ldiv!(cache::_HermOrSym, A, B) = A \ B
-_ldiv!(cache::_HermOrSym, A::_Strided, B::AbstractVecOrMat) = A \ B
-_ldiv!(cache::_HermOrSym, A::_Solvable, B::AbstractVecOrMat) = A \ B
 
 _rdiv!(cache, A, B) = _copy_solution!(cache, A / B)
 _rdiv!(cache, A::AbstractMatrix, B::_Strided) =
@@ -660,30 +619,26 @@ function _rdiv!(cache, A::AbstractMatrix, B::_Solvable)
     rdiv!(cache, B)
     cache
 end
-_rdiv!(cache::_HermOrSym, A, B) = A / B
-_rdiv!(cache::_HermOrSym, A::AbstractMatrix, B::_Strided) = A / B
-_rdiv!(cache::_HermOrSym, A::AbstractMatrix, B::_Solvable) = A / B
-_rdiv!(cache::Symmetric, A::Symmetric, s::Number) = _scale_herm_sym!(cache, /, s, A, Val(false))
-_rdiv!(cache::Hermitian, A::Hermitian, s::Real) = _scale_herm_sym!(cache, /, s, A, Val(false))
-_rdiv!(cache::Symmetric, A::Symmetric, J::UniformScaling) =
-    iszero(J.λ) ? A / J : _scale_herm_sym!(cache, /, J.λ, A, Val(false))
-_rdiv!(cache::Hermitian, A::Hermitian, J::UniformScaling{<:Real}) =
-    iszero(J.λ) ? A / J : _scale_herm_sym!(cache, /, J.λ, A, Val(false))
 
 # A structured matrix stores only some of its elements, so it can hold a result only
 # if Julia returns that result in the same wrapper, and a `Bidiagonal` only if it is
 # on the same side. For any other result the caller makes the ordinary call and
-# leaves the cache as it was. `Symmetric` and `Hermitian` have their own forms above,
-# and no broadcast returns them.
+# leaves the cache as it was.
 const _Triangular = Union{UpperTriangular,UnitUpperTriangular,LowerTriangular,UnitLowerTriangular}
 const _Structured = Union{Diagonal,Bidiagonal,Tridiagonal,SymTridiagonal,_Triangular,UpperHessenberg}
-for W in (:Diagonal, :Bidiagonal, :Tridiagonal, :SymTridiagonal, :UpperTriangular,
-          :UnitUpperTriangular, :LowerTriangular, :UnitLowerTriangular, :UpperHessenberg)
-    @eval _wrapper(::$W) = $W
-end
+_wrapper(cache) = Base.typename(typeof(cache)).wrapper
 
 _holds(cache, args...) = true
+# `Symmetric` and `Hermitian` are filled only by `_scale!`, which needs dense storage
+# on both sides: Julia keeps the zeros of a structured one. No broadcast returns them.
+const _DenseHermOrSym = Union{Symmetric{<:Number,<:StridedMatrix},Hermitian{<:Number,<:StridedMatrix}}
 _holds(::_HermOrSym, bc) = false
+@inline function _holds(cache::_HermOrSym, op::F, A, B) where {F}
+    X = _scaled(op, A, B)
+    R = Base.promote_op(op, typeof(A), typeof(B))
+    X isa _HermOrSym && X.uplo == cache.uplo && cache isa _DenseHermOrSym &&
+        R <: _DenseHermOrSym && _may_return(R, cache) && !Base.has_offset_axes(cache, X)
+end
 @inline function _holds(cache::_Structured, op::F, A, B) where {F}
     R = Base.promote_op(op, typeof(A), typeof(B))
     _may_return(R, cache) && _full_storage(cache) || return false

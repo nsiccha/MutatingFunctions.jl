@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.19
+
+- Dividing by a scalar or a `UniformScaling` (`A / s`, `s \ A`, `A / λI`, `λI \ A`)
+  now fills every cache that the matching product fills, without allocating. Before,
+  only `Symmetric` and `Hermitian` caches did, and every other one received a copy of
+  a newly allocated result. On Julia 1.10, copying into a `Bidiagonal` cache also took
+  time quadratic in its size.
+- Multiplying by `Inf` or `NaN` and dividing by zero now keep the zeros that a
+  structured matrix does not store, as Julia does. Before, `apply!!(C, *, Inf, D)`
+  with a `Diagonal` `D` threw an `ArgumentError` for a `Diagonal` cache, and wrote
+  `NaN` off the diagonal of a `Matrix`. The other structured matrices did the same.
+- A vector or a `UniformScaling` times a `UniformScaling` returns the ordinary result
+  instead of throwing a `MethodError`.
+
 ## 0.1.18
 
 - With a `Diagonal`, `Bidiagonal`, `Tridiagonal`, `SymTridiagonal`, triangular or

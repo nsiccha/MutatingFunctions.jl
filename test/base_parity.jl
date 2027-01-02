@@ -237,11 +237,25 @@ end
         c = fill(-7.0, dims)
         @test apply!!(c, op, A, B) === c
     end
-    # `apply_fixed!!` fills a cache of the right size for scalar multiples and divisions too.
-    doubled = zeros(3, 2)
-    @test apply_fixed!!(doubled, *, 2.0, R) === doubled && doubled == 2.0 * R
-    @test apply_fixed!!(doubled, /, R, 2.0) === doubled && doubled == R / 2.0
-    @test apply_fixed!!(doubled, \, 2.0, R) === doubled && doubled == 2.0 \ R
+    # A scalar multiple or quotient of a dense array needs no other storage.
+    scaled_bytes(g::G, c, op::F, a, b) where {G,F} = @allocated g(c, op, a, b)
+    for g in (apply!!, apply_fixed!!), A in (R, R[:, 1], view(R, 1:2, :), collect(R')', reshape(view(R, :), 2, 3))
+        for (op, a, b) in ((*, 2.0, A), (*, A, 2.0), (/, A, 2.0), (\, 2.0, A), (*, 2.0I, A), (\, 2.0I, A))
+            c = fill(-7.0, size(A))
+            scaled_bytes(g, c, op, a, b)
+            @test scaled_bytes(g, c, op, a, b) == 0
+            @test (@inferred g(c, op, a, b)) === c && c == op(a, b)
+        end
+        # The cache can be the operand, or share other elements with it.
+        c = collect(A)
+        @test scaled_bytes(g, c, /, c, 2.0) == 0 && c == A / 2.0
+        c = collect(1.0:4.0)
+        @test g(view(c, 2:4), /, view(c, 1:3), 2.0) == [0.5, 1.0, 1.5]
+    end
+    # Julia has no `mul!` for these.
+    column = fill(-7.0, 2, 1)
+    @test apply!!(column, *, v, 2.0I) === column && column == v * 2.0I
+    @test apply!!(column, *, 2I, 3I) === 6I
     # A scalar result comes back as it is, whatever the cache.
     for g in (apply!!, apply_fixed!!), c in ([-7.0], [-7.0;;], fill(-7.0, 3))
         for (op, A, B) in ((*, v', v), (\, v, v), (*, 2.0, 3.0), (/, 3.0, 2.0))
@@ -532,6 +546,20 @@ end
         @test agrees(apply!!, kinds(n)[i], broadcast, *, 2.0, x)
     end
 
+    # Julia leaves the elements that are not stored at zero, also where `Inf * 0` or
+    # `0 / 0` would be `NaN`: in a cache of the operand's own kind and in a dense one.
+    for (i, x) in enumerate(kinds(3)), s in (0.0, Inf, NaN, Inf * I),
+        (f, args) in ((*, (s, x)), (*, (x, s)), (/, (x, s)), (\, (s, x)))
+        @test agrees(apply!!, kinds(3)[i], f, args...)
+        dense = fill(-7.0, 3, 3)
+        @test apply!!(dense, f, args...) === dense && same(dense, f(args...))
+    end
+    for (i, x) in enumerate(kinds(3)), cache in (kinds(3)[i], fill(-7.0, 3, 3))
+        before = deepcopy(cache)
+        @test_throws SingularException apply!!(cache, /, x, 0.0I)
+        @test isequal(cache, before)
+    end
+
     # A nested broadcast keeps the side only if all its `Bidiagonal`s share it.
     nested(x, y) = (2.0, Broadcast.broadcasted(+, x, y))
     for (x, y) in ((BU, BU), (BL, BL), (BU, BL)), i in 3:5
@@ -543,7 +571,7 @@ end
     for g in (apply!!, apply_fixed!!)
         for (x, r) in ((Dg, Dg), (BU, BU), (BL, BL), (Tr, Tr), (ST, ST), (Up, Up), (Lo, Lo),
                        (UU, Up), (UL, Lo), (He, He)),
-            (op, a, b) in ((*, 2.0, x), (*, x, 2.0), (*, 2.0I, x))
+            (op, a, b) in ((*, 2.0, x), (*, x, 2.0), (*, 2.0I, x), (/, x, 2.0), (/, x, 2.0I))
             cache = deepcopy(r)
             bytes(g, cache, op, a, b)
             @test bytes(g, cache, op, a, b) == 0
