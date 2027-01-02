@@ -6,7 +6,8 @@
   now fills every cache that the matching product fills, without allocating. Before,
   only `Symmetric` and `Hermitian` caches did, and every other one received a copy of
   a newly allocated result. On Julia 1.10, copying into a `Bidiagonal` cache also took
-  time quadratic in its size.
+  time quadratic in its size. The exception is `s \ A` for a `Symmetric` or
+  `Hermitian` `A`: Julia returns a `Matrix`, which fills only a dense cache.
 - Multiplying by `Inf` or `NaN` and dividing by zero now keep the zeros that a
   structured matrix does not store, as Julia does. Before, `apply!!(C, *, Inf, D)`
   with a `Diagonal` `D` threw an `ArgumentError` for a `Diagonal` cache, and wrote
