@@ -41,9 +41,9 @@ resizing `cache` ([below](#when-a-buffer-must-keep-its-length)).
 | `+` with `λ * I` | copy + add to the diagonal      | LinearAlgebra; a square `Matrix` plus a `UniformScaling` |
 | `permutedims`    | elementwise copy                | a `Matrix`, or a contiguous `Vector` view reshaped to one |
 | `getindex`       | elementwise gather              | `A[idx]` and `A[i, idx]`; integer or `Bool` mask; scalar reads, so a `SubArray`/`ReshapedArray` source is Enzyme-safe |
-| `*`              | `mul!`, or stored-triangle scale | LinearAlgebra; array result requires pre-sized `cache`. `Symmetric`/`Hermitian` caches scale their stored triangle for scalar or `UniformScaling` products |
-| `\`              | `ldiv!`                         | LinearAlgebra; solves in the cache with a triangular or diagonal matrix, an `LU`, or `lu(A)` of a dense square matrix ([below](#solves)); array result requires pre-sized `cache` |
-| `/`              | copy + `rdiv!`, or stored-triangle scale | like `\`, for a matrix divided by one of these; `Symmetric`/`Hermitian` caches divide their stored triangle in place by a scalar or `UniformScaling` |
+| `*`              | `mul!`, or stored-triangle scale | LinearAlgebra; array result requires pre-sized `cache`. A multiple by a scalar or `UniformScaling` also fills a `Symmetric` or `Hermitian` cache |
+| `\`              | `ldiv!`, or elementwise for `s \ A` | LinearAlgebra; solves in the cache with a triangular or diagonal matrix, an `LU`, or `lu(A)` of a dense square matrix ([below](#solves)); array result requires pre-sized `cache` |
+| `/`              | copy + `rdiv!`, or elementwise for `A / s` | like `\`, for a matrix divided by one of these. A quotient by a scalar or `UniformScaling` fills the same caches as a multiple |
 | `rand`           | `rand!`                         | Random                                         |
 | `randn`          | `randn!`                        | Random                                         |
 | `quantile`       | `quantile!` on a private copy   | Statistics; preserves `v`, allocating sorting workspace while reusing the output cache |
